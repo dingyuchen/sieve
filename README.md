@@ -105,8 +105,8 @@ An ad hoc build (Xcode calls it **Release Testing**) installs on registered devi
 Edit the settings at the top of `project.yml`, then run `xcodegen generate`:
 
 ```yaml
-SIEVE_BUNDLE_ID: com.yourname.myguard
-SIEVE_APP_GROUP: group.com.yourname.myguard
+SIEVE_BUNDLE_ID: com.yourname.sieve
+SIEVE_APP_GROUP: group.com.yourname.sieve
 DEVELOPMENT_TEAM: ABCDE12345   # your Team ID, from Membership details
 ```
 
