@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Swift package tests (parser, converter, DNS, WebKit compile check)
+        working-directory: Packages/SieveKit
+        run: swift test
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Web Extension tests (scriptlets, procedural cosmetics)
+        working-directory: WebExtensionTests
+        run: |
+          npm ci
+          npm test
+
+      - name: Generate Xcode project
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Build iOS app (simulator, unsigned)
+        run: |
+          xcodebuild -project Sieve.xcodeproj -scheme Sieve \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO build | tail -20

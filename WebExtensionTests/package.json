@@ -1,0 +1,11 @@
+{
+  "name": "sieve-webextension-tests",
+  "private": true,
+  "description": "Tests for the Sieve Safari Web Extension scripts (run with Node + jsdom).",
+  "scripts": {
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "jsdom": "26.1.0"
+  }
+}

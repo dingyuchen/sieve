@@ -1,0 +1,119 @@
+# Sieve: an ad blocker for iOS with no server
+
+Sieve blocks ads and trackers on iOS the same way AdGuard for iOS does. It downloads filter lists directly from the people who publish them and converts them on the device. It needs **no backend**.
+
+| Layer | iOS mechanism | Covers |
+|---|---|---|
+| **Content blockers** (×5) | Safari Content Blocker extensions (`WKContentRuleList` JSON) | Network + CSS blocking in Safari / `SFSafariViewController` |
+| **Sieve Advanced** | Safari Web Extension + native messaging | Scriptlets (e.g. YouTube), CSS injection, procedural cosmetics (`:has-text`, `:upward`, `:xpath`…) |
+| **DNS protection** | `NEPacketTunnelProvider` (DNS-only split tunnel) | Ad/tracker domains in **all apps** |
+
+## Architecture
+
+```
+ Filter list publishers (EasyList, AdGuard, uBO, …)
+            │  HTTPS, direct, daily (BGAppRefreshTask) or on demand
+            ▼
+ ┌──────────────── Sieve.app ────────────────┐
+ │ FilterUpdater  → download list text       │
+ │ FilterPipeline → parse once into the IR   │  Packages/SieveKit (pure Swift, unit tested on macOS)
+ │   ├─ SafariConverter → 5 JSON shards      │
+ │   ├─ advanced rules  → advanced.json      │
+ │   └─ DNSBlocklistBuilder → dns.bin        │
+ │ SFContentBlockerManager.reload (rollback  │
+ │   to the previous shard if Safari rejects)│
+ └──────────────────┬────────────────────────┘
+                    ▼   App Group container (settings.json, shards/, advanced.json, dns.bin)
+   ┌────────────────┼──────────────────────┬──────────────────────────────┐
+   ▼                ▼                      ▼                              ▼
+ Blocker×5        Sieve Advanced          Packet tunnel                  Darwin notifications
+ shard + user     content.js ⇄ background  198.18.0.2:53 only;            settings / dns-list changed
+ allowlist merged  ⇄ native handler        blocked → 0.0.0.0 / ::,
+ at load time      (AdvancedRuleIndex)     others → DoH (1.1.1.1 …)
+```
+
+### Key design decisions
+
+- **One parser, several compilers.** `RuleParser` reads AdGuard, uBlock Origin and Adblock Plus syntax into a typed intermediate representation (IR). Each target takes only the part of the IR it can express:
+  - **Safari:** network rules and simple CSS hiding.
+  - **Web Extension:** scriptlets, CSS injection and procedural selectors.
+  - **DNS:** `||domain^` rules, hosts files and plain domain lists.
+- **Shards split by category.** Each Safari content blocker holds at most 150k rules, so the five blockers each take one category: Ads, Privacy, Social, Annoyances and Custom.
+  - Safari evaluates each blocker on its own, so **exceptions from every list are copied into every shard**.
+  - Rule order within a shard matters, because `ignore-previous-rules` only cancels rules listed before it. The order is: blocks → network exceptions → cosmetic → `$elemhide` exceptions → `$important` → `$document` allowlists.
+- **The allowlist is merged when a blocker loads.** Each content blocker extension appends the user's allowlist to its pre-converted shard when Safari asks for it. Turning a site on or off therefore only needs a Safari reload, never a re-conversion. The Web Extension's toolbar popup does exactly this.
+- **Rule budget.** Cosmetic selectors are grouped about 250 per rule. Selectors that are obviously malformed are dropped first, because WebKit discards a whole grouped rule if any one selector in it is invalid.
+- **DNS lookups fit within the extension memory limit.** Blocked domains are stored as sorted 64-bit FNV-1a hashes in a memory-mapped file: 1M domains take about 8 MB. A lookup checks the name and each parent domain (`a.b.ads.com` → `b.ads.com` → `ads.com`).
+- **Raw JavaScript rules are trusted only from the user.** `#%#` rules from downloaded lists are skipped. Scriptlets come from a fixed built-in library (`scriptlets.js`).
+
+## Repository layout
+
+```
+Packages/SieveKit/
+  Sources/FilterKit/      Rule IR, parser, Safari converter, advanced-rule index, DNS list + packet code
+  Sources/SieveShared/    App Group paths, settings store, filter catalog, updater, blocker merger
+  Sources/sievectl/       macOS CLI: convert real lists and validate them with WebKit
+  Tests/                  XCTest suites (incl. compiling output with WKContentRuleListStore)
+App/                      SwiftUI app (Protection, Filters, My Rules, Allowlist)
+Extensions/ContentBlocker Shared handler for the 5 content blocker targets
+Extensions/WebExtension   Native handler + Resources/ (manifest, content/background/popup JS)
+Extensions/PacketTunnel   DNS filtering tunnel
+WebExtensionTests/        Node + jsdom tests for scriptlets.js and procedural.js
+project.yml               XcodeGen spec (the .xcodeproj is generated, not committed)
+```
+
+## Building
+
+Requirements: Xcode 16 or later, iOS 17 or later, and [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`).
+
+```sh
+xcodegen generate
+open Sieve.xcodeproj
+```
+
+**To run on a device**, edit two settings at the top of `project.yml`:
+
+- `SIEVE_BUNDLE_ID`: a bundle ID you own.
+- `SIEVE_APP_GROUP`: `group.` followed by that bundle ID.
+
+Then set `DEVELOPMENT_TEAM` and run `xcodegen generate` again. All 8 targets take their bundle IDs, App Group and Info.plist keys from these two settings.
+
+**The DNS tunnel needs the Network Extension capability.** Packet tunnels don't run in the Simulator. On a device, they need a provisioning profile with the `packet-tunnel-provider` entitlement.
+
+**After installing**, open Sieve once so it downloads and converts the lists. Then go to **Settings → Apps → Safari → Extensions**:
+
+- Turn on all five "Sieve …" blockers.
+- Turn on "Sieve Advanced" and choose *Allow → All Websites*.
+
+## Testing
+
+```sh
+# Core logic (43 FilterKit + 6 SieveShared tests; includes a WebKit compile check)
+cd Packages/SieveKit && swift test
+
+# Web extension scripts
+cd WebExtensionTests && npm ci && npm test
+
+# Convert real lists and compile them with Safari's engine (macOS)
+cd Packages/SieveKit
+swift run -c release sievectl convert --out /tmp/sieve general=easylist.txt privacy=easyprivacy.txt
+swift run -c release sievectl validate /tmp/sieve/general.json /tmp/sieve/privacy.json
+swift run -c release sievectl dns --out /tmp/dns.bin hosts.txt && swift run sievectl lookup /tmp/dns.bin ads.example.com
+```
+
+During development these checks passed:
+
+- **Real lists, on a Mac.** EasyList, AdGuard Base, uBO filters, EasyPrivacy and the Fanboy lists (about 274k lines) converted in about 4.5 s into about 200k Safari rules. Every shard compiled cleanly with `WKContentRuleListStore`.
+- **Default lists, in the iOS Simulator.** The default lists downloaded and converted on the device, and all blockers reloaded in Safari without errors.
+
+## Known limitations
+
+These are the same limits AdGuard and 1Blocker face on iOS:
+
+- **Content blockers work only in Safari and `SFSafariViewController`.** Other apps get only DNS-level, domain-level blocking.
+- **Safari can't express some rules.** Rules using `$redirect`, `$removeparam`, `$csp`, HTML filtering, `example.*` domains, or regexes with `|` or `{n}` are skipped and counted in the app as "Unsupported". Where a rule has both `domain=a.com|~b.a.com`, only the included domain is kept.
+- **Scriptlets may run late.** They come from a native round-trip and are injected as an inline `<script>`. They can start after a page's own scripts, and pages with a strict CSP can block them. A per-host cache in the background script reduces the delay.
+- **The DNS tunnel takes the device's single VPN slot.** It blocks whole domains only, so it can't remove first-party ads such as YouTube or Instagram ads. In Split-Tunnel mode, iOS may fall back to system DNS if the tunnel answers slowly.
+- **Updates have to compile within time limits.** iOS gives background refresh only a short time, and Safari can take several seconds per blocker to compile a large shard.
+
+Filter lists are downloaded at runtime and keep their own licenses: EasyList is GPLv3 / CC BY-SA, and the AdGuard and uBO filters are GPLv3. This repository doesn't include them.
