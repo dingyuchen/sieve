@@ -117,3 +117,11 @@ These are the same limits AdGuard and 1Blocker face on iOS:
 - **Updates have to compile within time limits.** iOS gives background refresh only a short time, and Safari can take several seconds per blocker to compile a large shard.
 
 Filter lists are downloaded at runtime and keep their own licenses: EasyList is GPLv3 / CC BY-SA, and the AdGuard and uBO filters are GPLv3. This repository doesn't include them.
+
+## License
+
+Copyright (C) 2026 Ding YuChen
+
+Sieve is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. This is the same license AdGuard for iOS uses. See [LICENSE](LICENSE) for the full text.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
