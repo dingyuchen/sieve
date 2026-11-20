@@ -15,3 +15,6 @@ DerivedData/
 xcuserdata/
 node_modules/
 .DS_Store
+
+# Ad hoc archives / exports
+build/

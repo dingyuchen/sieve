@@ -85,6 +85,107 @@ Then set `DEVELOPMENT_TEAM` and run `xcodegen generate` again. All 8 targets tak
 - Turn on all five "Sieve …" blockers.
 - Turn on "Sieve Advanced" and choose *Allow → All Websites*.
 
+## Installing an ad hoc build on a device
+
+An ad hoc build (Xcode calls it **Release Testing**) installs on registered devices without TestFlight or the App Store. You can register up to 100 devices of each type per membership year.
+
+**You need:**
+
+- A paid Apple Developer Program membership. Free accounts can't create ad hoc profiles or use the Network Extension capability that DNS protection needs.
+- Xcode, signed in to that account (**Xcode → Settings → Accounts**).
+- The UDID of each device you want to install on.
+
+### 1. Register the device
+
+1. Get the UDID. Connect the device to your Mac, select it in Finder, and click the text under its name until the UDID appears. You can also find it in **Xcode → Window → Devices and Simulators** under *Identifier*.
+2. Add the UDID at [developer.apple.com → Devices](https://developer.apple.com/account/resources/devices/list). Running a debug build on the device from Xcode once also registers it.
+
+### 2. Set your identifiers
+
+Edit the settings at the top of `project.yml`, then run `xcodegen generate`:
+
+```yaml
+SIEVE_BUNDLE_ID: com.yourname.myguard
+SIEVE_APP_GROUP: group.com.yourname.myguard
+DEVELOPMENT_TEAM: ABCDE12345   # your Team ID, from Membership details
+```
+
+With automatic signing, Xcode creates the App IDs, the App Group and the capabilities the first time you archive. If you manage signing manually, create these App IDs yourself:
+
+| Target | Bundle ID | Capabilities |
+|---|---|---|
+| Sieve (app) | `SIEVE_BUNDLE_ID` | App Groups, Network Extensions |
+| Blocker ×5 | `….blocker.general` / `.privacy` / `.social` / `.annoyances` / `.custom` | App Groups |
+| SieveWebExtension | `….webextension` | App Groups |
+| SievePacketTunnel | `….tunnel` | App Groups, Network Extensions |
+
+All eight targets must belong to the same App Group (`SIEVE_APP_GROUP`).
+
+### 3. Archive and export
+
+**In Xcode:**
+
+1. Choose the **Any iOS Device (arm64)** destination.
+2. Choose **Product → Archive**.
+3. In the Organizer, click **Distribute App**, then **Release Testing**, then **Export**.
+
+The export folder contains `Sieve.ipa`.
+
+**From the command line:**
+
+```sh
+mkdir -p build
+xcodebuild archive -project Sieve.xcodeproj -scheme Sieve -configuration Release \
+  -destination 'generic/platform=iOS' -archivePath build/Sieve.xcarchive \
+  -allowProvisioningUpdates
+
+cat > build/ExportOptions.plist <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>method</key><string>release-testing</string>
+  <key>signingStyle</key><string>automatic</string>
+  <key>teamID</key><string>ABCDE12345</string>
+  <key>thinning</key><string>&lt;none&gt;</string>
+</dict>
+</plist>
+EOF
+
+xcodebuild -exportArchive -archivePath build/Sieve.xcarchive -exportPath build/adhoc \
+  -exportOptionsPlist build/ExportOptions.plist -allowProvisioningUpdates
+```
+
+`-allowProvisioningUpdates` lets Xcode create or refresh the ad hoc provisioning profile so it includes every registered device. On Xcode versions before 15.3, use `ad-hoc` instead of `release-testing` as the method.
+
+### 4. Install
+
+Ad hoc builds don't need Developer Mode turned on. Use any of these methods:
+
+- **Finder:** connect the device and drag `build/adhoc/Sieve.ipa` onto it in the Finder window.
+- **Apple Configurator:** select the device, then choose **Add → Apps** and pick the `.ipa`.
+- **Command line:** `devicectl` installs `.app` bundles, so unzip the `.ipa` first:
+  ```sh
+  unzip -q -o build/adhoc/Sieve.ipa -d build/adhoc/unzipped
+  xcrun devicectl device install app --device "<device name or UDID>" build/adhoc/unzipped/Payload/Sieve.app
+  ```
+- **Over the air:** in the export dialog, check *Include manifest for over-the-air installation*. Host the `.ipa` and the `manifest.plist` it generates over HTTPS. Then open `itms-services://?action=download-manifest&url=https://your.host/manifest.plist` in Safari on the device.
+
+### 5. First launch
+
+1. Open the app once so it downloads and converts the filter lists.
+2. Turn on the blockers and Sieve Advanced, as described under [Building](#building).
+3. When you turn on DNS protection, iOS asks to add a VPN configuration. Tap **Allow**.
+
+### Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| "Unable to install" or "integrity could not be verified" | The device isn't in the ad hoc profile. Register its UDID, export again with `-allowProvisioningUpdates`, then reinstall. |
+| The app stops opening after a year | Ad hoc profiles expire after 12 months. Archive, export and install again. |
+| Blockers show 0 rules, or Sieve Advanced does nothing | The targets don't share an App Group. Check each one with `codesign -d --entitlements - build/adhoc/unzipped/Payload/Sieve.app/PlugIns/SieveBlockerGeneral.appex`. |
+| The DNS toggle fails right away | The Network Extensions capability is missing from the app's App ID or the tunnel's App ID. |
+
 ## Testing
 
 ```sh
