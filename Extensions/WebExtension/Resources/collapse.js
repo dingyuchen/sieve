@@ -18,6 +18,8 @@ const SieveCollapse = (() => {
   const VISIBILITY_ATTRIBUTES = ["class", "style", "hidden"];
   // The attributes of an image or a <picture> <source> that choose what is fetched.
   const SOURCE_ATTRIBUTES = ["srcset", "sizes", "media", "type"];
+  // Frame attributes that start a new navigation or change when it happens.
+  const FRAME_ATTRIBUTES = ["src", "srcdoc", "loading"];
   // Image URLs remembered from Resource Timing, beyond what Safari's own buffer keeps.
   const MAX_REMEMBERED = 5000;
 
@@ -340,14 +342,16 @@ const SieveCollapse = (() => {
     }
 
     function trackFrame(frame) {
-      if (!isWebURL(frame.src)) return;
       const gen = (frameGen.get(frame) || 0) + 1;
       frameGen.set(frame, gen);
       forgetFrame(frame);  // a new navigation: forget whether a lazy frame was in view
       queue.delete(frame);
       // A hidden lazy frame never comes into view, so it would never load: show it and judge
       // the new source afresh. (Other frames load while hidden, and their load shows them.)
+      // This holds for any new source, srcdoc and blob: included.
       if (isLazy(frame)) restore(frame);
+      // Only a web URL can be blocked, so only those need a verdict.
+      if (!isWebURL(frame.src) || frame.hasAttribute("srcdoc")) return;
       pendingFrames.add(frame);
       // Before page load there is no need for a timer: window load waits for every frame
       // that is going to load, so whatever is still blank at that point was blocked.
@@ -383,7 +387,7 @@ const SieveCollapse = (() => {
         if (record.type === "attributes") {
           const target = record.target;
           // A new source, or a lazy frame switched to eager (it may load now): judge it afresh.
-          if (target.tagName === "IFRAME" && (record.attributeName === "src" || record.attributeName === "loading")) trackFrame(target);
+          if (target.tagName === "IFRAME" && FRAME_ATTRIBUTES.includes(record.attributeName)) trackFrame(target);
           else if (target.tagName === "IMG") sourceChanged(target);
           else if (target.tagName === "SOURCE" && target.parentElement && target.parentElement.tagName === "PICTURE") {
             target.parentElement.querySelectorAll("img").forEach(sourceChanged);
@@ -453,7 +457,7 @@ const SieveCollapse = (() => {
     document.addEventListener("error", onError, true);
     document.addEventListener("load", onLoad, true);
     mutations = new MutationObserver(onMutations);
-    mutations.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ["src", "loading", ...SOURCE_ATTRIBUTES] });
+    mutations.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: [...FRAME_ATTRIBUTES, ...SOURCE_ATTRIBUTES] });
     if (document.readyState === "complete") {
       pageLoaded = true;
       document.querySelectorAll("iframe").forEach(trackFrame);

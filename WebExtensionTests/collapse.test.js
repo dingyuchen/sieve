@@ -656,3 +656,23 @@ test("wrapper collapsing stops at <dialog>, and nothing collapses in designMode"
   await tick();
   assert.deepEqual(collapsed(w2), []);
 });
+
+test("a collapsed lazy frame reused for srcdoc or a blob: URL is shown again", async () => {
+  const w = await load(`<!doctype html><body><p>Text</p></body>`);
+  const io = fakeIntersectionObserver(w);
+  w.addEventListener("load", (e) => { if (e.isTrusted && e.target !== w.document) e.stopImmediatePropagation(); }, true);
+  w.SieveCollapse.watch({ frameGraceMs: 10 }).activate();
+  const frames = ["one", "two"].map((id) => {
+    const f = blankFrame(w, id, `https://ads.example/${id}`, { loading: "lazy" });
+    w.document.body.appendChild(f);
+    return f;
+  });
+  await tick(30);
+  io.callback(frames.map((target) => ({ target, isIntersecting: true })));
+  await tick(30);
+  assert.deepEqual(collapsed(w), ["one", "two"]);
+  frames[0].setAttribute("srcdoc", "<p>Preview</p>");
+  frames[1].src = "blob:https://site.example/1234";
+  await tick(30);
+  assert.deepEqual(collapsed(w), []);
+});
