@@ -245,7 +245,10 @@ const SieveCollapse = (() => {
     function onLoad(event) {
       const el = event.target;
       if (el instanceof HTMLIFrameElement) pendingFrames.delete(el);
-      if (el instanceof HTMLImageElement || el instanceof HTMLIFrameElement) restore(el);
+      if (el instanceof HTMLImageElement || el instanceof HTMLIFrameElement) {
+        queue = queue.filter((queued) => queued !== el);  // it loaded after all
+        restore(el);
+      }
     }
 
     function onPageLoad() {

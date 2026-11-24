@@ -218,3 +218,13 @@ test("an 'Advertising' link, or a slot holding one, is kept; dfp and data-module
   await tick(40);
   assert.deepEqual(collapsed(w), ["dfp-top", "module"]);
 });
+
+test("an image that loads before activate is not collapsed on activate", async () => {
+  const w = await load(PAGE);
+  const c = w.SieveCollapse.watch();
+  fail(w, "ad");
+  await tick();
+  w.document.getElementById("ad").dispatchEvent(new w.Event("load"));  // a fallback loaded
+  c.activate();
+  assert.deepEqual(collapsed(w), []);
+});
