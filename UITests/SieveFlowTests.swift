@@ -26,6 +26,19 @@ final class SieveFlowTests: XCTestCase {
         sieve.waitForUpdateToFinish(self)
         pause(1.5)
         XCTAssertTrue(app.staticTexts["0 of 5 enabled"].exists, "Blockers should start disabled")
+
+        // The Safari section links to Safari's extension settings.
+        let openExtensionSettings = app.buttons.matching(identifier: "Open Safari Extension Settings")
+        waitFor(openExtensionSettings.firstMatch).tap()
+        let settings = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
+        // The Simulator's Settings can't show the Safari Extensions page itself, so only check
+        // that Settings comes forward (via the fallback on the iOS 26.3 Simulator).
+        XCTAssertTrue(settings.wait(for: .runningForeground, timeout: 10), "Settings should open")
+        pause(2.5)
+        attachScreenshot("Safari extension settings opened from Sieve")
+        app.activate()
+        waitFor(app.navigationBars["Sieve"])
+        pause()
         app.swipeUp(); pause(0.8); app.swipeUp(); pause(2)
         XCTAssertGreaterThan(sieve.ruleCount("Ads") ?? 0, 1000, "Ads shard should have rules")
         XCTAssertGreaterThan(sieve.ruleCount("Privacy") ?? 0, 1000, "Privacy shard should have rules")
@@ -57,6 +70,9 @@ final class SieveFlowTests: XCTestCase {
         // Back in Sieve: every blocker reports enabled.
         app.activate()
         waitUntil(timeout: 10, "Protection should show 5 of 5 enabled") { app.staticTexts["5 of 5 enabled"].exists }
+        // Only Sieve Advanced's settings link remains once every blocker is on.
+        XCTAssertEqual(app.buttons.matching(identifier: "Open Safari Extension Settings").count, 1,
+                       "The blockers' settings link should hide once all are enabled")
         pause(1.5)
 
         if !protectedRightAway {
