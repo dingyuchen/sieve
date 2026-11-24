@@ -27,8 +27,11 @@
     .catch(() => collapser.stop());
 
   function apply(rules) {
-    if (!rules || rules.allowlisted) { collapser.stop(); return; }
-    collapser.activate();
+    // Only a reply carrying the page's rules says the site isn't allowlisted. Errors and
+    // unreadable settings come back as {}, which must not turn collapsing on.
+    if (rules && !rules.allowlisted && Array.isArray(rules.css)) collapser.activate();
+    else collapser.stop();
+    if (!rules || rules.allowlisted) return;
     const scriptlets = rules.scriptlets || [];
     const scripts = rules.scripts || [];
     const code = SieveScriptlets.build(scriptlets);
