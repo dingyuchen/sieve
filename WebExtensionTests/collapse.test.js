@@ -12,6 +12,10 @@ async function load(html, { timed = [] } = {}) {
   const w = dom.window;
   await new Promise((resolve) => (w.document.readyState === "complete" ? resolve() : w.addEventListener("load", resolve)));
   w.performance.getEntriesByName = (name) => (timed.includes(name) ? [{ name }] : []);
+  // jsdom can't compute ::before / ::after styles; `w.pseudoContent` (id → content) stands in.
+  const computed = w.getComputedStyle.bind(w);
+  w.pseudoContent = {};
+  w.getComputedStyle = (el, pseudo) => (pseudo ? { content: w.pseudoContent[el.id] || "none" } : computed(el));
   w.eval(source + "\nwindow.SieveCollapse = SieveCollapse;");
   return w;
 }
@@ -373,4 +377,31 @@ test("wrapper collapsing stops at custom elements and shadow hosts", async () =>
   fail(w, "b");
   await tick();
   assert.deepEqual(collapsed(w), ["a", "b"]);
+});
+
+test("an image whose timing entry is past Safari's buffer is still recognised as a 404", async () => {
+  const w = await load(PAGE);  // the buffer has no entries at all, as when it is full
+  const queued = [{ name: "https://site.example/missing.png", initiatorType: "img" }];
+  let deliver = null;
+  w.PerformanceObserver = class {
+    constructor(cb) { deliver = cb; }
+    observe() {}
+    disconnect() {}
+    takeRecords() { return queued.splice(0); }
+  };
+  w.SieveCollapse.watch().activate();
+  fail(w, "broken");  // its entry is queued, not delivered yet
+  fail(w, "ad");      // blocked: no entry anywhere
+  await tick();
+  assert.deepEqual(collapsed(w), ["outer", "inner", "link", "ad"]);
+  assert.equal(typeof deliver, "function");
+});
+
+test("a wrapper with ::before or ::after content is kept", async () => {
+  const w = await load(PAGE);
+  w.pseudoContent.link = '"\\25B6"';  // a play icon on the link
+  w.SieveCollapse.watch().activate();
+  fail(w, "ad");
+  await tick();
+  assert.deepEqual(collapsed(w), ["ad"]);
 });

@@ -2,7 +2,8 @@
 // Safari content blockers (and the DNS tunnel) stop the request, but the <img> or <iframe>
 // keeps its width and height. WebKit leaves two reliable traces that this script looks for:
 //   - A blocked image fires `error` and never gets a Resource Timing entry. A 404 does get
-//     one, so ordinary broken images are left alone.
+//     one, so ordinary broken images are left alone. Safari's timing buffer keeps only a
+//     page's first entries, so a PerformanceObserver records the rest.
 //   - A blocked frame never navigates. It keeps its initial about:blank document, which the
 //     parent can read, and never fires `load`. A frame that loaded cross-origin throws instead.
 // Runs in the content-script world (the DOM is shared with the page).
@@ -15,16 +16,11 @@ const SieveCollapse = (() => {
   const MAX_WRAPPERS = 3;
   const INVISIBLE_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "LINK", "META", "BR"]);
   const VISIBILITY_ATTRIBUTES = ["class", "style", "hidden"];
+  // Image URLs remembered from Resource Timing, beyond what Safari's own buffer keeps.
+  const MAX_REMEMBERED = 5000;
 
   const isWebURL = (url) => /^https?:/i.test(url || "");
 
-  function imageWasBlocked(img, url) {
-    if ((img.currentSrc || img.src) !== url) return false;  // the page swapped in a fallback
-    if (img.naturalWidth > 0) return false;
-    const perf = globalThis.performance;
-    if (!perf || typeof perf.getEntriesByName !== "function") return false;
-    return perf.getEntriesByName(url).length === 0;
-  }
 
   function frameLooksBlocked(frame) {
     if (!isWebURL(frame.src) || frame.hasAttribute("srcdoc")) return false;
@@ -41,8 +37,13 @@ const SieveCollapse = (() => {
     return getComputedStyle(el).display === "none";
   }
 
-  // True when `parent` shows nothing besides `child`: no text and no other visible element.
+  // True when `parent` shows nothing besides `child`: no text, no other visible element and
+  // no ::before / ::after content (an icon on a link, say).
   function onlyHolds(parent, child) {
+    for (const pseudo of ["::before", "::after"]) {
+      const content = getComputedStyle(parent, pseudo).content;
+      if (content && content !== "none" && content !== "normal") return false;
+    }
     for (const node of parent.childNodes) {
       if (node === child) continue;
       if (node.nodeType === 3 && node.data.trim()) return false;
@@ -69,6 +70,41 @@ const SieveCollapse = (() => {
     let wrapperObserver = null;
     let ancestorObserver = null;
     let mutations = null;
+
+    // Every image request that reached the network, as Resource Timing reports it.
+    const reached = new Set();
+    let timingObserver = null;
+    if (typeof PerformanceObserver === "function") {
+      try {
+        timingObserver = new PerformanceObserver((list) => remember(list.getEntries()));
+        timingObserver.observe({ type: "resource", buffered: true });
+      } catch (e) {
+        timingObserver = null;
+      }
+    }
+
+    function remember(entries) {
+      for (const entry of entries) {
+        if (entry.initiatorType !== "img") continue;
+        reached.delete(entry.name);
+        reached.add(entry.name);
+        if (reached.size > MAX_REMEMBERED) reached.delete(reached.values().next().value);
+      }
+    }
+
+    function reachedNetwork(url) {
+      const perf = globalThis.performance;
+      if (perf && typeof perf.getEntriesByName === "function" && perf.getEntriesByName(url).length) return true;
+      if (!timingObserver) return false;
+      remember(timingObserver.takeRecords());  // entries queued but not yet delivered
+      return reached.has(url);
+    }
+
+    function imageWasBlocked(img, url) {
+      if ((img.currentSrc || img.src) !== url) return false;  // the page swapped in a fallback
+      if (img.naturalWidth > 0) return false;
+      return !reachedNetwork(url);
+    }
 
     function hide(el) {
       if (saved.has(el)) return;
@@ -330,6 +366,7 @@ const SieveCollapse = (() => {
         mutations.disconnect();
         if (lazyObserver) lazyObserver.disconnect();
         stopWatchingWrappers();
+        if (timingObserver) timingObserver.disconnect();
         pendingFrames.clear();
         for (const ref of hiddenRefs) { const el = ref.deref(); if (el) show(el); }
         hiddenRefs.clear();

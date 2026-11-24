@@ -21,16 +21,32 @@
   // load; nothing is collapsed until the rules confirm the site is not allowlisted.
   const collapser = SieveCollapse.watch();
 
-  browser.runtime
-    .sendMessage({ action: "getRules", host })
-    .then(apply)
+  const getRules = (h) => browser.runtime.sendMessage({ action: "getRules", host: h });
+  const rules = getRules(host);
+  rules.then(apply).catch(() => {});
+
+  // Collapse only when the native side confirmed that neither this frame's site nor the
+  // top-level site (the one the user allowlists) is allowlisted. An empty reply (an error, or
+  // settings that can't be read) or an unknown top-level site leaves the page as Safari drew it.
+  const topHost = topHostname();
+  const confirmed = (reply) => !!reply && reply.allowlisted === false;
+  Promise.all([rules, !topHost ? null : topHost === host ? rules : getRules(topHost)])
+    .then(([own, top]) => (confirmed(own) && confirmed(top) ? collapser.activate() : collapser.stop()))
     .catch(() => collapser.stop());
 
+  function topHostname() {
+    if (window === window.top) return host;
+    try {
+      return window.top.location.hostname;
+    } catch (e) {
+      // Cross-origin: the top-level origin is the last of the ancestor origins.
+      const origins = location.ancestorOrigins;
+      if (!origins || !origins.length) return "";
+      try { return new URL(origins[origins.length - 1]).hostname; } catch (e2) { return ""; }
+    }
+  }
+
   function apply(rules) {
-    // Collapse only when the native side confirmed the site is not allowlisted; an empty reply
-    // (an error, or settings that can't be read) leaves the page as Safari rendered it.
-    if (rules && rules.allowlisted === false) collapser.activate();
-    else collapser.stop();
     if (!rules || rules.allowlisted) return;
     const scriptlets = rules.scriptlets || [];
     const scripts = rules.scripts || [];
