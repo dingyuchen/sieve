@@ -717,3 +717,25 @@ test("a wrapper that draws a logo with a CSS mask is kept", async () => {
   await tick();
   assert.deepEqual(collapsed(w), ["a"]);
 });
+
+test("a wrapper holding a closed dialog or popover is kept", async () => {
+  const w = await load(`<!doctype html><body><p>Text</p>
+    <div id="w1"><img id="a" src="https://ads.example/a.png"><dialog id="lightbox"><p>Zoom</p></dialog></div>
+    <div id="w2"><img id="b" src="https://ads.example/b.png"><div hidden><div id="menu" popover>Menu</div></div></div></body>`);
+  w.SieveCollapse.watch().activate();
+  fail(w, "a");
+  fail(w, "b");
+  await tick();
+  assert.deepEqual(collapsed(w), ["a", "b"]);
+});
+
+test("wrapper collapsing stops at a closed shadow root the extension API reveals", async () => {
+  const w = await load(`<!doctype html><body><p>Text</p><div id="d"><div id="widget"><img id="a" src="https://ads.example/a.png"></div></div></body>`);
+  const widget = w.document.getElementById("widget");
+  widget.attachShadow({ mode: "closed" });
+  w.browser = { dom: { openOrClosedShadowRoot: (el) => (el === widget ? {} : null) } };
+  w.SieveCollapse.watch().activate();
+  fail(w, "a");
+  await tick();
+  assert.deepEqual(collapsed(w), ["a"]);
+});

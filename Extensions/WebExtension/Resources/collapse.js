@@ -56,6 +56,7 @@ const SieveCollapse = (() => {
   const SELF_CONTAINED_TAGS = new Set(["VIDEO", "AUDIO", "OBJECT", "CANVAS", "DIALOG"]);
   const CONTROL_ROLES = /^(button|checkbox|menuitem|menuitemcheckbox|menuitemradio|option|radio|switch|tab|slider|combobox|link|textbox|searchbox|treeitem|gridcell)$/i;
   const EDITABLE = '[contenteditable]:not([contenteditable="false"])';
+  const TOP_LAYER = "dialog, [popover]";
 
   // Native controls, interactive roles, focusable and labelled elements. A plain link is not
   // one: a link around a blocked image is the classic ad markup.
@@ -82,9 +83,24 @@ const SieveCollapse = (() => {
     for (const node of parent.childNodes) {
       if (node === child) continue;
       if (node.nodeType === 3 && node.data.trim()) return false;
-      if (node.nodeType === 1 && !isHidden(node)) return false;
+      if (node.nodeType !== 1) continue;
+      if (!isHidden(node)) return false;
+      // A closed dialog or popover is hidden now, but shows in the top layer once opened;
+      // inside a collapsed wrapper it couldn't (and a modal one would leave the page inert).
+      if (node.matches(TOP_LAYER) || node.querySelector(TOP_LAYER)) return false;
     }
     return true;
+  }
+
+  // Shadow roots, closed ones included where Safari offers the extension API for it.
+  function hasShadowRoot(el) {
+    if (el.shadowRoot) return true;
+    try {
+      const dom = typeof browser !== "undefined" ? browser.dom : undefined;
+      return !!(dom && typeof dom.openOrClosedShadowRoot === "function" && dom.openOrClosedShadowRoot(el));
+    } catch (e) {
+      return false;
+    }
   }
 
   function watch(options = {}) {
@@ -195,7 +211,7 @@ const SieveCollapse = (() => {
         if (!parent || parent === document.body || parent === document.documentElement) break;
         // A web component can render its own content from a shadow root (closed ones can't be
         // seen), so its light DOM says nothing about whether it is empty.
-        if (parent.shadowRoot || parent.tagName.includes("-")) break;
+        if (hasShadowRoot(parent) || parent.tagName.includes("-")) break;
         // A control (an icon-only button, say) still does something with nothing to show.
         if (isControl(parent) || SELF_CONTAINED_TAGS.has(parent.tagName)) break;
         if (!onlyHolds(parent, node)) break;
