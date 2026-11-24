@@ -17,13 +17,18 @@
     });
   }
 
+  // Start watching for blocked images and frames now, so none are missed while the rules
+  // load; nothing is collapsed until the rules confirm the site is not allowlisted.
+  const collapser = SieveCollapse.watch();
+
   browser.runtime
     .sendMessage({ action: "getRules", host })
     .then(apply)
-    .catch(() => {});
+    .catch(() => collapser.stop());
 
   function apply(rules) {
-    if (!rules || rules.allowlisted) return;
+    if (!rules || rules.allowlisted) { collapser.stop(); return; }
+    collapser.activate();
     const scriptlets = rules.scriptlets || [];
     const scripts = rules.scripts || [];
     const code = SieveScriptlets.build(scriptlets);

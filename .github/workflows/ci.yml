@@ -19,7 +19,7 @@ jobs:
         with:
           node-version: 22
 
-      - name: Web Extension tests (scriptlets, procedural cosmetics)
+      - name: Web Extension tests (scriptlets, procedural cosmetics, collapsing)
         working-directory: WebExtensionTests
         run: |
           npm ci
