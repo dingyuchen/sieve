@@ -587,3 +587,45 @@ test("a collapsed wrapper removed and put back is watched under its ancestors ag
   await tick();
   assert.deepEqual(collapsed(w), ["a"]);
 });
+
+test("a blocked fallback image inside a <video> does not hide the video", async () => {
+  const w = await load(`<!doctype html><body><p>Text</p>
+    <div id="player"><video id="v" controls><source src="https://site.example/clip.mp4"><img id="a" src="https://ads.example/poster.png"></video></div></body>`);
+  w.SieveCollapse.watch().activate();
+  fail(w, "a");
+  await tick();
+  assert.deepEqual(collapsed(w), ["a"]);
+});
+
+test("a lazy frame switched to eager loading is judged without waiting to come into view", async () => {
+  const w = await load(`<!doctype html><body><p>Text</p></body>`);
+  const io = fakeIntersectionObserver(w);
+  w.addEventListener("load", (e) => { if (e.isTrusted && e.target !== w.document) e.stopImmediatePropagation(); }, true);
+  w.SieveCollapse.watch({ frameGraceMs: 10 }).activate();
+  const frame = blankFrame(w, "frame", "https://ads.example/frame.html", { loading: "lazy" });
+  w.document.body.appendChild(frame);
+  await tick(30);
+  assert.deepEqual(collapsed(w), []);
+  frame.setAttribute("loading", "eager");
+  await tick(40);
+  assert.deepEqual(collapsed(w), ["frame"]);
+  assert.equal(io.observed.has(frame), false);
+});
+
+test("an intersection entry older than the current observation is ignored", async () => {
+  const w = await load(`<!doctype html><body><p>Text</p></body>`);
+  const io = fakeIntersectionObserver(w);
+  w.addEventListener("load", (e) => { if (e.isTrusted && e.target !== w.document) e.stopImmediatePropagation(); }, true);
+  w.SieveCollapse.watch({ frameGraceMs: 10 }).activate();
+  const frame = blankFrame(w, "frame", "https://example.org/first", { loading: "lazy" });
+  w.document.body.appendChild(frame);
+  await tick(30);
+  const earlier = w.performance.now() - 1000;  // from an observation of its earlier source
+  frame.src = "https://example.org/second";
+  await tick(30);  // observed again for the new source
+  assert.equal(io.observed.has(frame), true);
+  io.callback([{ target: frame, isIntersecting: true, time: earlier }]);
+  await tick(40);
+  assert.deepEqual(collapsed(w), []);
+  assert.equal(io.observed.has(frame), true);
+});

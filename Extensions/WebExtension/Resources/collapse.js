@@ -47,6 +47,7 @@ const SieveCollapse = (() => {
   }
 
   const CONTROL_TAGS = new Set(["BUTTON", "SUMMARY", "LABEL", "SELECT", "TEXTAREA", "INPUT", "DETAILS"]);
+  const MEDIA_TAGS = new Set(["VIDEO", "AUDIO", "OBJECT", "CANVAS"]);
   const CONTROL_ROLES = /^(button|checkbox|menuitem|option|radio|switch|tab|slider|combobox)$/i;
 
   // Native controls, interactive roles and labelled elements. A plain link is not one: a link
@@ -85,6 +86,7 @@ const SieveCollapse = (() => {
     const collapsedSource = new WeakMap(); // collapsed image → the source that was blocked
     const frameGen = new WeakMap();   // frame → generation, bumped each time it is (re)tracked
     const observedGen = new WeakMap(); // lazy frame → the generation it is being observed for
+    const observedAt = new WeakMap(); // lazy frame → when that observation started
     let state = "waiting";            // waiting → active | stopped
     let queue = new Map();            // blocked element → recheck, while waiting for activate()
     let pageLoaded = false;
@@ -179,8 +181,9 @@ const SieveCollapse = (() => {
         // A web component can render its own content from a shadow root (closed ones can't be
         // seen), so its light DOM says nothing about whether it is empty.
         if (parent.shadowRoot || parent.tagName.includes("-")) break;
-        // A control (an icon-only button, say) still does something with nothing to show.
-        if (isControl(parent)) break;
+        // A control (an icon-only button, say) still does something with nothing to show, and
+        // media draws itself: a <video>'s fallback image is not what it shows.
+        if (isControl(parent) || MEDIA_TAGS.has(parent.tagName)) break;
         if (!onlyHolds(parent, node)) break;
         chain.push(parent);
         node = parent;
@@ -316,14 +319,16 @@ const SieveCollapse = (() => {
             if (!entry.isIntersecting) continue;
             const frame = entry.target;
             const seenGen = observedGen.get(frame);
-            // An entry queued for an earlier source says nothing about the current one.
+            // An entry queued for an earlier source or observation says nothing about this one.
             if (seenGen !== frameGen.get(frame) || !pendingFrames.has(frame)) continue;
+            if (typeof entry.time === "number" && entry.time < (observedAt.get(frame) ?? 0)) continue;
             lazyObserver.unobserve(frame);
             lazySeen.add(frame);
             setTimeout(() => checkFrame(frame, seenGen), graceMs);
           }
         });
         observedGen.set(frame, gen);
+        observedAt.set(frame, performance.now());
         lazyObserver.observe(frame);
         return;
       }
@@ -373,7 +378,8 @@ const SieveCollapse = (() => {
       for (const record of records) {
         if (record.type === "attributes") {
           const target = record.target;
-          if (target.tagName === "IFRAME" && record.attributeName === "src") trackFrame(target);
+          // A new source, or a lazy frame switched to eager (it may load now): judge it afresh.
+          if (target.tagName === "IFRAME" && (record.attributeName === "src" || record.attributeName === "loading")) trackFrame(target);
           else if (target.tagName === "IMG") sourceChanged(target);
           else if (target.tagName === "SOURCE" && target.parentElement && target.parentElement.tagName === "PICTURE") {
             target.parentElement.querySelectorAll("img").forEach(sourceChanged);
@@ -443,7 +449,7 @@ const SieveCollapse = (() => {
     document.addEventListener("error", onError, true);
     document.addEventListener("load", onLoad, true);
     mutations = new MutationObserver(onMutations);
-    mutations.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ["src", ...SOURCE_ATTRIBUTES] });
+    mutations.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ["src", "loading", ...SOURCE_ATTRIBUTES] });
     if (document.readyState === "complete") {
       pageLoaded = true;
       document.querySelectorAll("iframe").forEach(trackFrame);
