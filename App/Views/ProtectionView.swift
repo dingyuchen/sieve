@@ -117,6 +117,11 @@ private struct DNSSection: View {
 
     var body: some View {
         Section {
+            if let error = model.dnsError {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .font(.footnote)
+            }
             Toggle(isOn: Binding(
                 get: { model.settings.dnsEnabled },
                 set: { on in Task { await model.setDNSEnabled(on) } }

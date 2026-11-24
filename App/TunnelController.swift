@@ -9,6 +9,11 @@ final class TunnelController: ObservableObject {
     private var manager: NETunnelProviderManager?
     private var statusObserver: NSObjectProtocol?
 
+    #if DEBUG && targetEnvironment(simulator)
+    private let simulatesPermissionRetry = ProcessInfo.processInfo.arguments.contains("--simulate-dns-permission-retry")
+    private var didDenyPermission = false
+    #endif
+
     var isRunning: Bool { status == .connected || status == .connecting || status == .reasserting }
 
     var statusText: String {
@@ -24,6 +29,9 @@ final class TunnelController: ObservableObject {
     }
 
     func load() async {
+        #if DEBUG && targetEnvironment(simulator)
+        if simulatesPermissionRetry { return }
+        #endif
         let managers = (try? await NETunnelProviderManager.loadAllFromPreferences()) ?? []
         manager = managers.first { ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == AppGroup.packetTunnelIdentifier }
         observe()
@@ -31,6 +39,18 @@ final class TunnelController: ObservableObject {
     }
 
     func setEnabled(_ enabled: Bool) async throws {
+        #if DEBUG && targetEnvironment(simulator)
+        if simulatesPermissionRetry {
+            if enabled && !didDenyPermission {
+                didDenyPermission = true
+                throw NEVPNError(.configurationReadWriteFailed, userInfo: [
+                    NSLocalizedDescriptionKey: "VPN permission was not granted."
+                ])
+            }
+            status = enabled ? .connected : .disconnected
+            return
+        }
+        #endif
         if enabled {
             let manager = self.manager ?? NETunnelProviderManager()
             let proto = NETunnelProviderProtocol()
