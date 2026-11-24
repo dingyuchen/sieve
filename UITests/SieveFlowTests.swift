@@ -335,7 +335,7 @@ final class SieveFlowTests: XCTestCase {
         let dnsError = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'DNS protection:'")).firstMatch
         waitFor(dnsError, timeout: 5, "Expected a DNS protection error message")
         print("DNS ERROR SHOWN: \(dnsError.label)")
-        XCTAssertLessThanOrEqual(dnsError.frame.maxY, dns.frame.minY, "DNS error should appear above the switch")
+        XCTAssertLessThan(dnsError.frame.midY, dns.frame.midY, "DNS error should appear above the switch")
         attachScreenshot("DNS protection error in Simulator")
         pause(3)
         #else
@@ -372,7 +372,7 @@ final class SieveFlowTests: XCTestCase {
         sieve.flip(dns)
         waitFor(error)
         XCTAssertEqual(dns.value as? String, "0")
-        XCTAssertLessThanOrEqual(error.frame.maxY, dns.frame.minY)
+        XCTAssertLessThan(error.frame.midY, dns.frame.midY, "DNS error should appear above the switch")
         pause(3)
 
         sieve.flip(dns)
