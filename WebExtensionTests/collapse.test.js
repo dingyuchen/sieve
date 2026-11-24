@@ -258,3 +258,11 @@ test("an ad-marked container holding a frame that can't be seen into is kept", a
   await tick(40);
   assert.deepEqual(collapsed(w), []);
 });
+
+test("an ad-marked container holding a visible audio player is kept", async () => {
+  const w = await load(`<!doctype html><body><p>Text</p><div id="promo" class="sponsored-ad" style="min-height: 90px"><audio id="player" controls src="https://site.example/episode.mp3" style="height: 54px"></audio></div></body>`);
+  withLayout(w);
+  w.SieveCollapse.watch({ frameGraceMs: 10 }).activate();
+  await tick(40);
+  assert.deepEqual(collapsed(w), []);
+});

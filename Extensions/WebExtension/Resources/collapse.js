@@ -146,7 +146,7 @@ const SieveCollapse = (() => {
       // An image or frame still loading (a lazy one below the fold, say) may show something.
       if (tag === "img") { if (!node.complete || (node.naturalWidth > 2 && sized(node, 2))) return true; continue; }
       if (tag === "iframe") { if ((isWebURL(node.src) || frameShows(node)) && sized(node, 2)) return true; continue; }
-      if (["video", "canvas", "svg", "object", "embed"].includes(tag)) { if (sized(node, 16)) return true; continue; }
+      if (["video", "audio", "canvas", "svg", "object", "embed"].includes(tag)) { if (sized(node, 16)) return true; continue; }
       if (FORM_CONTROLS.has(node.tagName)) return true;
       if (tag === "a" && node.hasAttribute("href") && node.textContent.trim()) return true;
       const style = getComputedStyle(node);
