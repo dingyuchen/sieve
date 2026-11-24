@@ -1,6 +1,8 @@
 import FilterKit
+import SafariServices
 import SieveShared
 import SwiftUI
+import UIKit
 
 struct ProtectionView: View {
     @EnvironmentObject private var model: AppModel
@@ -58,6 +60,11 @@ struct ProtectionView: View {
                         .foregroundStyle(model.blockerEnabled[shard] == true ? Color.accentColor : Color.secondary)
                 }
             }
+            if model.enabledBlockerCount < BlockerShard.allCases.count {
+                OpenSafariExtensionsButton(identifiers: BlockerShard.allCases
+                    .filter { model.blockerEnabled[$0] != true }
+                    .map(AppGroup.contentBlockerIdentifier))
+            }
         } footer: {
             if model.enabledBlockerCount < BlockerShard.allCases.count {
                 Text("Turn on every \"Sieve\" blocker in Settings → Apps → Safari → Extensions. Safari limits each blocker to 150,000 rules, so Sieve splits its filters across five.")
@@ -76,6 +83,7 @@ struct ProtectionView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            OpenSafariExtensionsButton(identifiers: [AppGroup.webExtensionIdentifier])
         } footer: {
             Text("Enable \"Sieve Advanced\" in Settings → Apps → Safari → Extensions and allow it on all websites. It runs rules that content blockers cannot express, such as YouTube ad scriptlets. Use its toolbar button to turn Sieve off for a site.")
         }
@@ -92,6 +100,50 @@ struct ProtectionView: View {
                 LabeledContent("Last updated", value: summary.date.formatted(date: .abbreviated, time: .shortened))
             } else {
                 Text("Filters have not been downloaded yet.").foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+/// Opens Settings at Safari's extension settings: straight to the extension's page when given
+/// one identifier, or the Extensions list with these highlighted. Before iOS 26.2, or if that
+/// fails, it opens Sieve's page in Settings, the closest place an app can link to.
+private struct OpenSafariExtensionsButton: View {
+    let identifiers: [String]
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        Button {
+            Task { await open() }
+        } label: {
+            Label("Open Safari Extension Settings", systemImage: "gear")
+        }
+    }
+
+    @MainActor
+    private func open() async {
+        if #available(iOS 26.2, *), await openSafariExtensionsSettings() { return }
+        // Settings may have opened even though the call failed or timed out; don't open it twice.
+        guard UIApplication.shared.applicationState == .active else { return }
+        if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+    }
+
+    /// Whether Settings opened. The call can also never complete (seen on the iOS 26.3
+    /// Simulator), so give up after a few seconds rather than leave the button doing nothing.
+    @available(iOS 26.2, *)
+    @MainActor
+    private func openSafariExtensionsSettings() async -> Bool {
+        await withCheckedContinuation { continuation in
+            var finished = false
+            let finish: @MainActor (Bool) -> Void = { opened in
+                guard !finished else { return }
+                finished = true
+                continuation.resume(returning: opened)
+            }
+            SFSafariSettings.openExtensionsSettings(forIdentifiers: identifiers) { error in finish(error == nil) }
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(3))
+                finish(false)
             }
         }
     }

@@ -17,12 +17,20 @@
     });
   }
 
+  // Start watching for blocked images and frames now, so none are missed while the rules
+  // load; nothing is collapsed until the rules confirm the site is not allowlisted.
+  const collapser = SieveCollapse.watch();
+
   browser.runtime
     .sendMessage({ action: "getRules", host })
     .then(apply)
-    .catch(() => {});
+    .catch(() => collapser.stop());
 
   function apply(rules) {
+    // Only a reply carrying the page's rules says the site isn't allowlisted. Errors and
+    // unreadable settings come back as {}, which must not turn collapsing on.
+    if (rules && !rules.allowlisted && Array.isArray(rules.css)) collapser.activate();
+    else collapser.stop();
     if (!rules || rules.allowlisted) return;
     const scriptlets = rules.scriptlets || [];
     const scripts = rules.scripts || [];
