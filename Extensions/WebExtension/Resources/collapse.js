@@ -2,7 +2,9 @@
 // Safari content blockers (and the DNS tunnel) stop the request, but the <img> or <iframe>
 // keeps its width and height. WebKit leaves two reliable traces that this script looks for:
 //   - A blocked image fires `error` and never gets a Resource Timing entry. A 404 does get
-//     one, so ordinary broken images are left alone.
+//     one, so ordinary broken images are left alone. Once the page's timing buffer is full
+//     (250 entries, which long pages like techradar.com reach), new 404s get no entry either,
+//     so images are no longer collapsed.
 //   - A blocked frame never navigates. It keeps its initial about:blank document, which the
 //     parent can read, and never fires `load`. A frame that loaded cross-origin throws instead.
 // It also collapses empty ad placeholders. Sites reserve room for an ad (a min-height, so the
@@ -20,12 +22,24 @@ const SieveCollapse = (() => {
 
   const isWebURL = (url) => /^https?:/i.test(url || "");
 
+  const TIMING_BUFFER_SIZE = 250;
+  let timingBufferFull = false;
+  try {
+    globalThis.performance.addEventListener("resourcetimingbufferfull", () => { timingBufferFull = true; });
+  } catch (e) {
+    // No event: the entry count below still tells.
+  }
+
   function imageWasBlocked(img, url) {
     if ((img.currentSrc || img.src) !== url) return false;  // the page swapped in a fallback
     if (img.naturalWidth > 0) return false;
     const perf = globalThis.performance;
     if (!perf || typeof perf.getEntriesByName !== "function") return false;
-    return perf.getEntriesByName(url).length === 0;
+    if (perf.getEntriesByName(url).length > 0) return false;  // it reached the network: a 404
+    // With the buffer full, a 404 gets no entry either, so a missing one proves nothing.
+    if (timingBufferFull) return false;
+    if (typeof perf.getEntriesByType === "function" && perf.getEntriesByType("resource").length >= TIMING_BUFFER_SIZE) return false;
+    return true;
   }
 
   function frameLooksBlocked(frame) {

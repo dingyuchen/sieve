@@ -240,3 +240,12 @@ test("a heading or paragraph whose text is 'Advertising' is kept", async () => {
   await tick(40);
   assert.deepEqual(collapsed(w), []);
 });
+
+test("images are not collapsed once the timing buffer is full", async () => {
+  const w = await load(PAGE);
+  w.performance.getEntriesByType = () => new Array(250).fill({});  // a long page filled it
+  w.SieveCollapse.watch().activate();
+  fail(w, "ad");
+  await tick();
+  assert.deepEqual(collapsed(w), []);
+});
