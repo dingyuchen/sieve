@@ -91,7 +91,7 @@ An ad hoc build (Xcode calls it **Release Testing**) installs on registered devi
 
 ### Builds from GitHub Releases
 
-Each push of a local build to the `release` branch publishes `Sieve.ipa` and its SHA-256 checksum to a separate [GitHub prerelease](https://github.com/dingyuchen/sieve/releases). Download the IPA and follow [the installation steps](#4-install) on a device included in the provisioning profiles.
+Each push of a local build to the `release` branch publishes `Sieve.ipa` and its SHA-256 checksum to a separate [GitHub release](https://github.com/dingyuchen/sieve/releases). Download the IPA and follow [the installation steps](#4-install) on a device included in the provisioning profiles.
 
 To publish from your Mac, install XcodeGen, sign in to your Apple Developer team in Xcode, and [register the devices](#1-register-the-device) you want to support. Commit the [signing settings](#2-set-your-identifiers) in `project.yml` to `main`. From the repository, run:
 
