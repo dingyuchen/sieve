@@ -1,16 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -lt 2 || $# -gt 3 ]]; then
-  echo "Usage: bash scripts/publish-adhoc.sh TEAM_ID BUNDLE_ID [APP_GROUP]" >&2
-  exit 1
-fi
-
-team_id=$1
-bundle_id=$2
-app_group=${3:-group.$bundle_id}
-if [[ ! $team_id =~ ^[A-Z0-9]{10}$ ]]; then
-  echo "Expected a 10-character Apple Developer Team ID." >&2
+if [[ $# -ne 0 ]]; then
+  echo "Usage: bash scripts/publish-adhoc.sh (uses signing settings from origin/main:project.yml)" >&2
   exit 1
 fi
 
@@ -37,14 +29,14 @@ cleanup() {
 trap cleanup EXIT
 
 git -C "$repo" worktree add --detach "$source_tree" "$source_sha"
-cat > "$work_dir/ExportOptions.plist" <<EOF
+# Xcode exports with the same team that signed the archive.
+cat > "$work_dir/ExportOptions.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>method</key><string>release-testing</string>
   <key>signingStyle</key><string>automatic</string>
-  <key>teamID</key><string>$team_id</string>
 </dict>
 </plist>
 EOF
@@ -54,8 +46,7 @@ EOF
   xcodegen generate
   xcodebuild archive -project Sieve.xcodeproj -scheme Sieve -configuration Release \
     -destination 'generic/platform=iOS' -archivePath "$work_dir/Sieve.xcarchive" \
-    -allowProvisioningUpdates "DEVELOPMENT_TEAM=$team_id" \
-    "SIEVE_BUNDLE_ID=$bundle_id" "SIEVE_APP_GROUP=$app_group"
+    -allowProvisioningUpdates
   xcodebuild -exportArchive -archivePath "$work_dir/Sieve.xcarchive" \
     -exportPath "$work_dir/export" -exportOptionsPlist "$work_dir/ExportOptions.plist" \
     -allowProvisioningUpdates

@@ -93,13 +93,13 @@ An ad hoc build (Xcode calls it **Release Testing**) installs on registered devi
 
 Each push of a local build to the `release` branch publishes `Sieve.ipa` and its SHA-256 checksum to a separate [GitHub prerelease](https://github.com/dingyuchen/sieve/releases). Download the IPA and follow [the installation steps](#4-install) on a device included in the provisioning profiles.
 
-To publish from your Mac, install XcodeGen, sign in to your Apple Developer team in Xcode, and [register the devices](#1-register-the-device) you want to support. Use the same [bundle ID and App Group](#2-set-your-identifiers) as your device build. From the repository, run:
+To publish from your Mac, install XcodeGen, sign in to your Apple Developer team in Xcode, and [register the devices](#1-register-the-device) you want to support. Commit the [signing settings](#2-set-your-identifiers) in `project.yml` to `main`. From the repository, run:
 
 ```sh
-bash scripts/publish-adhoc.sh ABCDE12345 com.yourname.sieve
+bash scripts/publish-adhoc.sh
 ```
 
-The optional third argument sets the App Group when it differs from `group.<bundle-id>`. The script archives and signs the current `origin/main` commit in a temporary worktree and creates or advances `release` with the IPA, checksum, and source commit SHA. GitHub Actions verifies the checksum and tags the release commit. Apple signing credentials stay on your Mac.
+The script uses the Team ID, bundle ID, and App Group from `origin/main` to archive and sign in a temporary worktree. It creates or advances `release` with the IPA, checksum, and source commit SHA. GitHub Actions verifies the checksum and tags the release commit. Apple signing credentials stay on your Mac.
 
 Keep `release` out of `main`. Each IPA contributes to the repository's Git history, and GitHub limits individual Git files to 100 MiB.
 
