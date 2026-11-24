@@ -387,7 +387,11 @@ const SieveCollapse = (() => {
         if (record.type === "attributes") {
           const target = record.target;
           // A new source, or a lazy frame switched to eager (it may load now): judge it afresh.
-          if (target.tagName === "IFRAME" && FRAME_ATTRIBUTES.includes(record.attributeName)) trackFrame(target);
+          if (target.tagName === "IFRAME" && FRAME_ATTRIBUTES.includes(record.attributeName)) {
+            // A loading change starts no navigation: only a frame still waiting to load needs
+            // judging afresh (one that loaded would never fire load again to be shown).
+            if (record.attributeName !== "loading" || pendingFrames.has(target)) trackFrame(target);
+          }
           else if (target.tagName === "IMG") sourceChanged(target);
           else if (target.tagName === "SOURCE" && target.parentElement && target.parentElement.tagName === "PICTURE") {
             target.parentElement.querySelectorAll("img").forEach(sourceChanged);

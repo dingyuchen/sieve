@@ -676,3 +676,21 @@ test("a collapsed lazy frame reused for srcdoc or a blob: URL is shown again", a
   await tick(30);
   assert.deepEqual(collapsed(w), []);
 });
+
+test("switching a loaded sandboxed frame to eager loading leaves it alone", async () => {
+  const w = await load(`<!doctype html><body><p>Text</p></body>`);
+  fakeIntersectionObserver(w);
+  w.SieveCollapse.watch({ frameGraceMs: 10 }).activate();
+  const frame = w.document.createElement("iframe");
+  frame.id = "embed";
+  frame.setAttribute("sandbox", "allow-scripts");
+  frame.setAttribute("loading", "lazy");
+  frame.src = "https://video.example/embed";
+  Object.defineProperty(frame, "contentWindow", { get() { throw new w.DOMException("Blocked", "SecurityError"); } });
+  w.document.body.appendChild(frame);
+  await tick();
+  frame.dispatchEvent(new w.Event("load"));  // it loaded
+  frame.setAttribute("loading", "eager");
+  await tick(40);
+  assert.deepEqual(collapsed(w), []);
+});
