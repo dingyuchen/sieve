@@ -16,6 +16,8 @@ const SieveCollapse = (() => {
   const MAX_WRAPPERS = 3;
   const INVISIBLE_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "LINK", "META", "BR", "SOURCE", "TRACK"]);
   const VISIBILITY_ATTRIBUTES = ["class", "style", "hidden"];
+  // The attributes of an image or a <picture> <source> that choose what is fetched.
+  const SOURCE_ATTRIBUTES = ["srcset", "sizes", "media", "type"];
   // Image URLs remembered from Resource Timing, beyond what Safari's own buffer keeps.
   const MAX_REMEMBERED = 5000;
 
@@ -145,7 +147,10 @@ const SieveCollapse = (() => {
       saved.delete(el);
       hiddenRefs.delete(refOf.get(el));
       refOf.delete(el);
-      if (wrapperChild.delete(el) && --hiddenWrappers === 0) stopWatchingWrappers();
+      if (wrapperChild.delete(el)) {
+        if (--hiddenWrappers === 0) stopWatchingWrappers();
+        else scheduleRewatch();
+      }
     }
 
     // Shows every wrapper hidden around `node`, including ones another blocked element hid.
@@ -199,6 +204,10 @@ const SieveCollapse = (() => {
       if (wrapperChild.has(wrapper)) return;  // already hidden and watched for another element
       wrapperChild.set(wrapper, child);
       hiddenWrappers++;
+      observeWrapper(wrapper);
+    }
+
+    function observeWrapper(wrapper) {
       wrapperObserver ||= new MutationObserver(onWrapperMutations);
       wrapperObserver.observe(wrapper, {
         childList: true, subtree: true, characterData: true,
@@ -210,6 +219,28 @@ const SieveCollapse = (() => {
       for (let el = wrapper.parentElement; el; el = el.parentElement) {
         ancestorObserver.observe(el, { attributes: true, attributeFilter: VISIBILITY_ATTRIBUTES });
       }
+    }
+
+    // Observers can't drop single nodes, so once a wrapper is shown again, rebuild the
+    // registrations from the wrappers still hidden (records already queued are handled first).
+    let rewatchScheduled = false;
+    function scheduleRewatch() {
+      if (rewatchScheduled || typeof WeakRef !== "function") return;
+      rewatchScheduled = true;
+      queueMicrotask(() => {
+        rewatchScheduled = false;
+        if (!wrapperObserver || !ancestorObserver) return;  // none hidden, or stopped
+        const insideRecords = wrapperObserver.takeRecords();
+        const ancestorRecords = ancestorObserver.takeRecords();
+        wrapperObserver.disconnect();
+        ancestorObserver.disconnect();
+        for (const ref of hiddenRefs) {
+          const el = ref.deref();
+          if (el && wrapperChild.has(el)) observeWrapper(el);
+        }
+        if (insideRecords.length) onWrapperMutations(insideRecords);
+        if (ancestorRecords.length) onAncestorMutations(ancestorRecords);
+      });
     }
 
     function recheckWrapper(el, checked) {
@@ -326,6 +357,8 @@ const SieveCollapse = (() => {
           }
           continue;
         }
+        // A <source> added to or removed from a <picture> can change the image it shows.
+        if (record.target.tagName === "PICTURE") record.target.querySelectorAll("img").forEach(sourceChanged);
         record.addedNodes.forEach(onAdded);
         if (record.removedNodes.length) removed = true;
       }
@@ -340,9 +373,11 @@ const SieveCollapse = (() => {
 
     // Everything that picks an image's source: src, srcset and any <picture> <source>.
     function sourceOf(img) {
-      const parts = [img.getAttribute("src"), img.getAttribute("srcset")];
+      const parts = [img.getAttribute("src"), img.getAttribute("srcset"), img.getAttribute("sizes")];
       if (img.parentElement && img.parentElement.tagName === "PICTURE") {
-        for (const source of img.parentElement.querySelectorAll("source")) parts.push(source.getAttribute("srcset"));
+        for (const source of img.parentElement.querySelectorAll("source")) {
+          for (const name of SOURCE_ATTRIBUTES) parts.push(source.getAttribute(name));
+        }
       }
       return parts.join("\n");
     }
@@ -376,7 +411,7 @@ const SieveCollapse = (() => {
     document.addEventListener("error", onError, true);
     document.addEventListener("load", onLoad, true);
     mutations = new MutationObserver(onMutations);
-    mutations.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ["src", "srcset"] });
+    mutations.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ["src", ...SOURCE_ATTRIBUTES] });
     if (document.readyState === "complete") {
       pageLoaded = true;
       document.querySelectorAll("iframe").forEach(trackFrame);

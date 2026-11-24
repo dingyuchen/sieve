@@ -476,3 +476,34 @@ test("a wrapper with a background image is kept", async () => {
   await tick();
   assert.deepEqual(collapsed(w), ["a"]);
 });
+
+test("a collapsed lazy <picture> is shown again when the page replaces its <source>", async () => {
+  const w = await load(`<!doctype html><body><p>Text</p>
+    <div id="wrap"><picture id="pic"><source id="s" srcset="https://ads.example/a.webp"><img id="a" loading="lazy" src="https://ads.example/a.png"></picture></div></body>`);
+  w.SieveCollapse.watch().activate();
+  fail(w, "a");
+  await tick();
+  assert.deepEqual(collapsed(w), ["wrap", "pic", "a"]);
+  const replacement = w.document.createElement("source");
+  replacement.srcset = "https://site.example/a.webp";
+  w.document.getElementById("s").replaceWith(replacement);
+  await tick();
+  assert.deepEqual(collapsed(w), []);
+});
+
+test("wrappers still hidden stay watched after another wrapper is shown again", async () => {
+  const w = await load(`<!doctype html><body><p>Text</p>
+    <div id="w1"><img id="a" src="https://ads.example/a.png"></div>
+    <div id="w2"><img id="b" src="https://ads.example/b.png"></div></body>`);
+  w.SieveCollapse.watch().activate();
+  fail(w, "a");
+  fail(w, "b");
+  await tick();
+  assert.deepEqual(collapsed(w), ["w1", "a", "w2", "b"]);
+  w.document.getElementById("a").dispatchEvent(new w.Event("load"));  // w1 shown: registrations rebuilt
+  await tick();
+  assert.deepEqual(collapsed(w), ["w2", "b"]);
+  w.document.getElementById("w2").append("Late content");
+  await tick();
+  assert.deepEqual(collapsed(w), ["b"]);
+});
