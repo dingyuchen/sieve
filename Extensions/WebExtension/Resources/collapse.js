@@ -99,6 +99,12 @@ const SieveCollapse = (() => {
     return text;
   }
 
+  function textHeight(el) {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    return typeof range.getBoundingClientRect === "function" ? range.getBoundingClientRect().height : Infinity;
+  }
+
   function frameShows(frame) {
     try {
       const body = frame.contentDocument && frame.contentDocument.body;
@@ -110,7 +116,11 @@ const SieveCollapse = (() => {
 
   // Whether an ad placeholder shows anything besides an "Advertisement" label.
   function placeholderHasContent(el) {
-    if (textOf(el).replace(AD_LABEL, "").replace(/[\s\p{P}]+/gu, "")) return true;
+    const text = textOf(el);
+    if (text.replace(AD_LABEL, "").replace(/[\s\p{P}]+/gu, "")) return true;
+    // An ad label only counts as empty inside reserved space: in a 420px slot it is a small line,
+    // while a heading such as <h1 id="advertising">Advertising</h1> is all text.
+    if (text.trim() && textHeight(el) >= el.getBoundingClientRect().height / 2) return true;
     for (const pseudo of ["::before", "::after"]) {
       const content = getComputedStyle(el, pseudo).content;
       if (content && content !== "none" && content !== "normal" && content.replace(/["'\s]/g, "").replace(AD_LABEL, "")) return true;

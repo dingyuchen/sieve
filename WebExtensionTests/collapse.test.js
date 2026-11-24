@@ -140,6 +140,8 @@ function withLayout(w) {
   };
   w.Element.prototype.getBoundingClientRect = function () { const h = height(this); return { top: 0, left: 0, width: h ? 300 : 0, height: h }; };
   w.Element.prototype.getClientRects = function () { return rendered(this) ? [this.getBoundingClientRect()] : []; };
+  // Text is one 30px line.
+  w.Range.prototype.getBoundingClientRect = function () { return { top: 0, left: 0, width: 300, height: this.toString().trim() ? 30 : 0 }; };
 }
 
 // Markup from webmd.com and techradar.com, where blocked ad scripts leave these empty.
@@ -226,5 +228,15 @@ test("an image that loads before activate is not collapsed on activate", async (
   await tick();
   w.document.getElementById("ad").dispatchEvent(new w.Event("load"));  // a fallback loaded
   c.activate();
+  assert.deepEqual(collapsed(w), []);
+});
+
+test("a heading or paragraph whose text is 'Advertising' is kept", async () => {
+  const w = await load(`<!doctype html><body><p>Text</p>
+    <h1 id="advertising" style="min-height: 40px">Advertising</h1>
+    <p class="ad-note" style="min-height: 30px">Ads</p></body>`);
+  withLayout(w);
+  w.SieveCollapse.watch({ frameGraceMs: 10 }).activate();
+  await tick(40);
   assert.deepEqual(collapsed(w), []);
 });
