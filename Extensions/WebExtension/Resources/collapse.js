@@ -55,18 +55,18 @@ const SieveCollapse = (() => {
     const saved = new WeakMap();      // hidden element → its own inline display value
     const hiddenRefs = new Set();     // WeakRefs to hidden elements, so stop() reaches detached ones
     const refOf = new WeakMap();      // hidden element → its entry in hiddenRefs
-    const wrappers = new WeakSet();   // hidden elements that were hidden only for what they hold
+    const wrapperChild = new WeakMap(); // hidden wrapper → the child it was hidden around
     const collapsed = new WeakMap();  // blocked element → elements hidden because of it
     const pendingFrames = new Set();  // frames with a web URL that have not fired load
     const lazySeen = new WeakSet();
     let state = "waiting";            // waiting → active | stopped
     let queue = new Map();            // blocked element → recheck, while waiting for activate()
-    let hiddenWrappers = 0;
     let pageLoaded = false;
     let lazyObserver = null;
+    let wrapperObserver = null;
     let mutations = null;
 
-    function hide(el, isWrapper) {
+    function hide(el) {
       if (saved.has(el)) return;
       saved.set(el, [el.style.getPropertyValue("display"), el.style.getPropertyPriority("display")]);
       if (typeof WeakRef === "function") {
@@ -76,7 +76,6 @@ const SieveCollapse = (() => {
         // Drop entries for hidden elements the page has discarded and the engine collected.
         if (hiddenRefs.size % 256 === 0) for (const r of hiddenRefs) if (!r.deref()) hiddenRefs.delete(r);
       }
-      if (isWrapper) { wrappers.add(el); hiddenWrappers++; }
       el.style.setProperty("display", "none", "important");
       el.setAttribute("data-sieve-collapsed", "");
     }
@@ -90,13 +89,13 @@ const SieveCollapse = (() => {
       saved.delete(el);
       hiddenRefs.delete(refOf.get(el));
       refOf.delete(el);
-      if (wrappers.has(el)) { wrappers.delete(el); hiddenWrappers--; }
+      wrapperChild.delete(el);
     }
 
     // Shows every wrapper hidden around `node`, including ones another blocked element hid.
     function showWrappersAround(node) {
       for (let el = node.parentElement; el; el = el.parentElement) {
-        if (wrappers.has(el)) show(el);
+        if (wrapperChild.has(el)) show(el);
       }
     }
 
@@ -113,7 +112,10 @@ const SieveCollapse = (() => {
         chain.push(parent);
         node = parent;
       }
-      chain.forEach((el, i) => hide(el, i > 0));
+      chain.forEach(hide);
+      for (let i = 1; i < chain.length; i++) watchWrapper(chain[i], chain[i - 1]);
+      // A detached image can load a new source; the document never sees that load.
+      if (el instanceof HTMLImageElement) el.addEventListener("load", onElementLoad);
       collapsed.set(el, chain);
     }
 
@@ -122,8 +124,34 @@ const SieveCollapse = (() => {
       const chain = collapsed.get(el);
       if (!chain) return;
       collapsed.delete(el);
+      el.removeEventListener("load", onElementLoad);
       chain.forEach(show);
       showWrappersAround(el);
+    }
+
+    const onElementLoad = (event) => restore(event.currentTarget);
+
+    // A wrapper stays hidden only while it holds nothing visible besides the blocked element,
+    // so watch for the page adding or revealing content in it.
+    function watchWrapper(wrapper, child) {
+      wrapperChild.set(wrapper, child);
+      wrapperObserver ||= new MutationObserver(onWrapperMutations);
+      wrapperObserver.observe(wrapper, {
+        childList: true, subtree: true, characterData: true,
+        attributes: true, attributeFilter: ["class", "style", "hidden"],
+      });
+    }
+
+    function onWrapperMutations(records) {
+      const checked = new Set();
+      for (const record of records) {
+        const start = record.target.nodeType === 1 ? record.target : record.target.parentElement;
+        for (let el = start; el; el = el.parentElement) {
+          if (!wrapperChild.has(el) || checked.has(el)) continue;
+          checked.add(el);
+          if (!onlyHolds(el, wrapperChild.get(el))) { show(el); showWrappersAround(el); }
+        }
+      }
     }
 
     function forgetFrame(frame) {
@@ -158,6 +186,10 @@ const SieveCollapse = (() => {
       pendingFrames.add(frame);
       // Before page load there is no need for a timer: window load waits for every frame
       // that is going to load, so whatever is still blank at that point was blocked.
+      // After page load, a frame still blank after the grace period is treated as blocked.
+      // WebKit shows no difference between a blocked frame and a slow one (same about:blank,
+      // readyState and timing), so a legitimate frame slower than that is hidden until its
+      // load event shows it again. Ad scripts add most ad frames after load, so these count.
       if (pageLoaded) setTimeout(() => checkFrame(frame), graceMs);
     }
 
@@ -166,9 +198,6 @@ const SieveCollapse = (() => {
       if (node.tagName === "IFRAME") trackFrame(node);
       else if (node.firstElementChild) node.querySelectorAll("iframe").forEach(trackFrame);
     }
-
-    const isContent = (node) => (node.nodeType === 3 && node.data.trim() !== "")
-      || (node.nodeType === 1 && !INVISIBLE_TAGS.has(node.tagName));
 
     function onMutations(records) {
       let removed = false;
@@ -179,11 +208,6 @@ const SieveCollapse = (() => {
         }
         record.addedNodes.forEach(trackFramesIn);
         if (record.removedNodes.length) removed = true;
-        // The page put something into a collapsed wrapper: it is no longer empty.
-        if (hiddenWrappers > 0 && Array.from(record.addedNodes).some(isContent)) {
-          if (wrappers.has(record.target)) show(record.target);
-          showWrappersAround(record.target);
-        }
       }
       if (removed) for (const frame of pendingFrames) if (!frame.isConnected) forgetFrame(frame);
     }
@@ -241,6 +265,7 @@ const SieveCollapse = (() => {
         window.removeEventListener("load", onPageLoad);
         mutations.disconnect();
         if (lazyObserver) lazyObserver.disconnect();
+        if (wrapperObserver) wrapperObserver.disconnect();
         pendingFrames.clear();
         for (const ref of hiddenRefs) { const el = ref.deref(); if (el) show(el); }
         hiddenRefs.clear();

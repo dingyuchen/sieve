@@ -176,3 +176,69 @@ test("stop restores collapsed elements the page had detached", async () => {
   assert.deepEqual(collapsed(w), []);
   assert.equal(outer.style.display, "");
 });
+
+test("a collapsed wrapper is shown again when the page reveals a fallback or fills in text", async () => {
+  const html = `<!doctype html><head><style>.off { display: none; }</style></head><body><p>Text</p>
+    <div id="w1"><img id="a" src="https://ads.example/a.png"><span id="fallback" class="off">Image unavailable</span></div>
+    <div id="w2"><img id="b" src="https://ads.example/b.png"> </div></body>`;
+  const w = await load(html);
+  w.SieveCollapse.watch().activate();
+  fail(w, "a");
+  fail(w, "b");
+  await tick();
+  assert.deepEqual(collapsed(w), ["w1", "a", "w2", "b"]);
+  w.document.getElementById("fallback").classList.remove("off");
+  w.document.getElementById("w2").lastChild.data = "Loading…";
+  await tick();
+  assert.deepEqual(collapsed(w), ["a", "b"]);
+});
+
+test("a collapsed image that loads a new source while detached is shown again", async () => {
+  const w = await load(PAGE);
+  w.SieveCollapse.watch().activate();
+  fail(w, "ad");
+  await tick();
+  const img = w.document.getElementById("ad");
+  const outer = w.document.getElementById("outer");
+  outer.remove();
+  img.src = "https://site.example/house-ad.png";
+  img.dispatchEvent(new w.Event("load"));  // fires while detached, so the document never sees it
+  w.document.getElementById("article").appendChild(outer);
+  assert.deepEqual(collapsed(w), []);
+});
+
+test("a lazy frame is judged only after it comes into view", async () => {
+  const w = await load(`<!doctype html><body><p>Text</p></body>`);
+  const observed = new Set();
+  let callback = null;
+  w.IntersectionObserver = class {
+    constructor(cb) { callback = cb; }
+    observe(el) { observed.add(el); }
+    unobserve(el) { observed.delete(el); }
+    disconnect() { observed.clear(); }
+  };
+  w.SieveCollapse.watch({ frameGraceMs: 10 }).activate();
+  const add = (id) => {
+    const f = w.document.createElement("iframe");
+    f.id = id;
+    f.setAttribute("loading", "lazy");
+    f.src = `https://example.org/${id}`;
+    Object.defineProperty(f, "contentWindow", { value: { location: { href: "about:blank" } } });
+    w.document.body.appendChild(f);
+    return f;
+  };
+  // jsdom fires load for every frame; WebKit never does for a blocked one, so swallow it.
+  w.addEventListener("load", (e) => { if (e.isTrusted && e.target !== w.document) e.stopImmediatePropagation(); }, true);
+  const blocked = add("blocked");
+  const slow = add("slow");
+  await tick(40);
+  assert.deepEqual(collapsed(w), []);  // off screen: not judged yet
+  assert.equal(observed.size, 2);
+
+  callback([blocked, slow].map((target) => ({ target, isIntersecting: true })));
+  await tick();
+  slow.dispatchEvent(new w.CustomEvent("load"));  // loads within the grace period
+  await tick(40);
+  assert.deepEqual(collapsed(w), ["blocked"]);
+  assert.equal(observed.size, 0);
+});
