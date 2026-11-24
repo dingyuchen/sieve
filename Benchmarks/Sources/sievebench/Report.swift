@@ -15,6 +15,8 @@ struct MarkdownReport {
     var note: String?
     /// …and so are changes smaller than this many seconds.
     var minimumDelta: Double = 0.02
+    /// …and timing changes whose Welch's t-test p-value is at least this.
+    var alpha: Double = 0.05
 
     func render() -> String {
         var lines: [String] = []
@@ -42,7 +44,7 @@ struct MarkdownReport {
             lines.append("Results for \(headLabel) (mean of \(runs), lower is better). There was no base result to compare with.")
         } else {
             lines.append("\(baseLabel) → \(headLabel), mean of \(runs) each\(comparable ? " on the same downloaded lists" : ""); lower is better. "
-                         + "Changes under \(format(threshold))% or \(Int(minimumDelta * 1000)) ms count as noise.")
+                         + "A change is flagged only if it's at least \(format(threshold))% and \(Int(minimumDelta * 1000)) ms, and significant in Welch's t-test (p < \(alpha)).")
         }
         lines.append("")
         lines.append(base.isEmpty ? "| Stage | Mean ± σ | p99 |" : "| Stage | Base (mean ± σ) | Head (mean ± σ) | Change (mean) | Change (p99) |")
@@ -60,11 +62,13 @@ struct MarkdownReport {
                 lines.append("| \(stage.title) | – | \(spread(headSamples)) | new | – |")
             } else {
                 let baseMean = mean(baseSamples)
-                var (text, regressed) = comparable ? change(from: baseMean, to: headMean, absoluteFloor: minimumDelta) : ("–", false)
-                // One run each, in a fixed order: a direction, not a measurement to flag.
+                var (text, regressed) = ("–", false)
                 if comparable, min(baseSamples.count, headSamples.count) < 2 {
+                    // One run each, in a fixed order: a direction, not a measurement to flag.
                     text = change(from: baseMean, to: headMean, absoluteFloor: .infinity).0 + " (1 run)"
-                    regressed = false
+                } else if comparable {
+                    (text, regressed) = change(from: baseMean, to: headMean, absoluteFloor: minimumDelta,
+                                               p: welchTTestPValue(baseSamples, headSamples))
                 }
                 if regressed { regressions += 1 }
                 // Shown for the spread of slow runs, never flagged: with a handful of runs p99 is
@@ -102,6 +106,7 @@ struct MarkdownReport {
         lines.append("- **Peak memory**: the benchmark process's peak physical footprint across every stage above except WebKit. It covers the standalone conversion and DNS build as well as the updates.")
         lines.append("- **σ**: the standard deviation of the runs, so mean ± σ shows the typical spread. It's left out for a stage measured once.")
         lines.append("- **p99**: the 99th percentile of the runs, interpolated. With only a few runs per side it is close to the slowest run, so it shows how bad the slow runs got and is never flagged; only the mean change is.")
+        lines.append("- **p**: the two-sided p-value of Welch's t-test on the base and head runs: roughly, how likely a difference in means this large is if the PR changed nothing. A change is flagged only when p < \(alpha), as well as being large enough.")
         lines.append("- **(1 run)**: a stage measured once per side, always base first. Its change shows a direction only and is never flagged.")
         lines.append("")
         lines.append("</details>")
@@ -165,31 +170,16 @@ struct MarkdownReport {
         reports.flatMap { $0.samples[stage.rawValue] ?? [] }
     }
 
-    /// The change as text, and whether it's a regression beyond the noise floor.
-    private func change(from base: Double, to head: Double, absoluteFloor: Double) -> (String, Bool) {
+    /// The change as text, and whether it's a regression beyond the noise floor. With a
+    /// p-value, the change must also be significant, and the p-value is shown.
+    private func change(from base: Double, to head: Double, absoluteFloor: Double, p: Double? = nil) -> (String, Bool) {
         guard base > 0 else { return ("–", false) }
         let percent = (head - base) / base * 100
         let text = (percent >= 0 ? "+" : "−") + format(abs(percent)) + "%"
-        guard abs(percent) >= threshold, abs(head - base) >= absoluteFloor else { return (text, false) }
-        return percent > 0 ? ("**\(text)** 🔺", true) : ("**\(text)** 🟢", false)
+        let pText = p.map { $0 < 0.001 ? " (p < 0.001)" : String(format: " (p = %.3f)", $0) } ?? ""
+        guard abs(percent) >= threshold, abs(head - base) >= absoluteFloor, (p ?? 0) < alpha else { return (text + pText, false) }
+        return percent > 0 ? ("**\(text)** 🔺" + pText, true) : ("**\(text)** 🟢" + pText, false)
     }
-}
-
-/// The `p`th percentile, interpolating linearly between the closest ranks.
-func percentile(_ values: [Double], _ p: Double) -> Double {
-    let sorted = values.sorted()
-    let rank = p / 100 * Double(sorted.count - 1)
-    let lower = Int(rank.rounded(.down)), upper = Int(rank.rounded(.up))
-    return sorted[lower] + (sorted[upper] - sorted[lower]) * (rank - Double(lower))
-}
-
-func mean(_ values: [Double]) -> Double { values.reduce(0, +) / Double(values.count) }
-
-/// Sample standard deviation (n − 1).
-func standardDeviation(_ values: [Double]) -> Double {
-    guard values.count > 1 else { return 0 }
-    let center = mean(values)
-    return (values.reduce(0) { $0 + ($1 - center) * ($1 - center) } / Double(values.count - 1)).squareRoot()
 }
 
 /// "4.73 s ± 0.21 s": the mean and one standard deviation, in the mean's unit.
@@ -200,7 +190,6 @@ private func spread(_ values: [Double]) -> String {
     return center >= 1 ? String(format: "%.2f s ± %.2f s", center, sigma)
                        : String(format: "%.0f ms ± %.0f ms", center * 1000, sigma * 1000)
 }
-
 
 private func format(_ value: Double) -> String { String(format: "%.1f", value) }
 

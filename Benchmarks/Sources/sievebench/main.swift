@@ -8,7 +8,7 @@ import Foundation
 //       Time conversion, DNS build and a full update over DIR's lists, then WebKit
 //       compilation of the resulting shards (slow: --webkit-iterations 0 skips it).
 //   sievebench report --head FILE... [--base FILE...] [--download FILE]
-//                     [--base-label TEXT] [--head-label TEXT] [--threshold PERCENT] [--note TEXT]
+//                     [--base-label TEXT] [--head-label TEXT] [--threshold PERCENT] [--alpha P] [--note TEXT]
 //       Print a Markdown summary, comparing base and head when both are given.
 //
 // Build with -c release: debug builds are several times slower and not representative.
@@ -96,7 +96,8 @@ do {
             baseLabel: args.all("base-label").joined(separator: " ").nonEmpty ?? "base",
             headLabel: args.all("head-label").joined(separator: " ").nonEmpty ?? "head",
             threshold: Double(args.one("threshold") ?? "") ?? 10,
-            note: args.all("note").joined(separator: " ").nonEmpty
+            note: args.all("note").joined(separator: " ").nonEmpty,
+            alpha: Double(args.one("alpha") ?? "") ?? 0.05
         )
         print(markdown.render(), terminator: "")
 
