@@ -703,3 +703,17 @@ test("a control whose role lists fallbacks is kept", async () => {
   await tick();
   assert.deepEqual(collapsed(w), ["a"]);
 });
+
+test("a wrapper that draws a logo with a CSS mask is kept", async () => {
+  const w = await load(`<!doctype html><body><p>Text</p>
+    <div id="d"><a id="logo" href="/"><img id="a" src="https://ads.example/a.png"></a></div></body>`);
+  const computed = w.getComputedStyle;
+  w.getComputedStyle = (el, pseudo) => {
+    const style = computed(el, pseudo);
+    return el.id === "logo" && !pseudo ? { display: style.display, webkitMaskImage: "url(\"logo.svg\")" } : style;
+  };
+  w.SieveCollapse.watch().activate();
+  fail(w, "a");
+  await tick();
+  assert.deepEqual(collapsed(w), ["a"]);
+});

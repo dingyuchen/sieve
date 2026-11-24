@@ -67,10 +67,14 @@ const SieveCollapse = (() => {
   }
 
   // True when `parent` shows nothing besides `child`: no text, no other visible element, no
-  // background image and no ::before / ::after content (an icon on a link, say).
+  // background or mask image and no ::before / ::after content (an icon on a link, say).
   function onlyHolds(parent, child) {
-    const background = getComputedStyle(parent).backgroundImage;
-    if (background && background !== "none") return false;  // a CSS placeholder
+    // A background image is a CSS placeholder; a mask draws a shape (a logo) from the
+    // wrapper's own colour.
+    const style = getComputedStyle(parent);
+    for (const image of [style.backgroundImage, style.maskImage, style.webkitMaskImage]) {
+      if (image && image !== "none") return false;
+    }
     for (const pseudo of ["::before", "::after"]) {
       const content = getComputedStyle(parent, pseudo).content;
       if (content && content !== "none" && content !== "normal") return false;
