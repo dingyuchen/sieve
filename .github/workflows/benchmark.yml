@@ -57,29 +57,41 @@ jobs:
           head/Benchmarks/.build/release/sievebench download \
             --root "$RUNNER_TEMP/lists" --out "$RUNNER_TEMP/download.json"
 
-      # Rounds alternate between base and head so slow periods on the runner hit both.
-      # WebKit takes minutes per compile, so it runs once per side, in the first round.
+      # Rounds alternate between base and head, and the second round runs them in the
+      # opposite order, so slow periods on the runner (or a faster second run) hit both sides.
+      # WebKit takes minutes per compile, so it runs once per side, in the first round; the
+      # report shows its change as a direction only.
       - name: Compile lists
+        id: compile
         env:
           BASE_OK: ${{ steps.base.outcome == 'success' }}
         run: |
           mkdir -p "$RUNNER_TEMP/results"
+          base_ok=$BASE_OK
           for round in 1 2; do
             webkit=$([ "$round" = 1 ] && echo 1 || echo 0)
-            for side in base head; do
-              [ "$side" = base ] && [ "$BASE_OK" != true ] && continue
+            order=$([ "$round" = 1 ] && echo "base head" || echo "head base")
+            for side in $order; do
+              if [ "$side" = base ] && [ "$base_ok" != true ]; then continue; fi
               echo "::group::$side, round $round"
-              "$side/Benchmarks/.build/release/sievebench" compile \
+              if ! "$side/Benchmarks/.build/release/sievebench" compile \
                 --root "$RUNNER_TEMP/lists" \
                 --iterations "$ITERATIONS" --webkit-iterations "$webkit" \
-                --out "$RUNNER_TEMP/results/$side-$round.json"
+                --out "$RUNNER_TEMP/results/$side-$round.json"; then
+                [ "$side" = head ] && exit 1
+                # E.g. a list targets a shard the base branch doesn't have.
+                echo "::warning::The benchmark failed on the base branch, so only the PR is reported."
+                base_ok=false
+                rm -f "$RUNNER_TEMP"/results/base-*.json
+              fi
               echo "::endgroup::"
             done
           done
+          echo "base_ok=$base_ok" >> "$GITHUB_OUTPUT"
 
       - name: Write report
         env:
-          BASE_OK: ${{ steps.base.outcome == 'success' }}
+          BASE_OK: ${{ steps.compile.outputs.base_ok }}
           EVENT: ${{ github.event_name }}
           BASE_REF: ${{ github.event.pull_request.base.ref }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -91,7 +103,7 @@ jobs:
           if [ "$BASE_OK" = true ]; then
             args+=(--base "$RUNNER_TEMP"/results/base-*.json --base-label "\`$BASE_REF\` (${BASE_SHA:0:7})")
           elif [ "$EVENT" = pull_request ]; then
-            args+=(--note "The benchmark didn't build against \`$BASE_REF\` (${BASE_SHA:0:7}), so only this PR was measured. See the job log.")
+            args+=(--note "The benchmark couldn't build or run against \`$BASE_REF\` (${BASE_SHA:0:7}), so only this PR was measured. See the job log.")
           fi
           {
             echo '<!-- sieve-list-benchmark -->'
@@ -117,8 +129,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
-            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- sieve-list-benchmark -->"))) | .id' | head -1)
+          # No pipe: if listing fails, the step fails rather than posting a duplicate comment.
+          ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- sieve-list-benchmark -->"))) | .id')
+          existing=${ids%%$'\n'*}
           if [ -n "$existing" ]; then
             gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$existing" -F body=@"$RUNNER_TEMP/report.md" > /dev/null
           else

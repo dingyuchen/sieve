@@ -63,13 +63,14 @@ struct DownloadReport: Codable {
 
 /// The stages `compile` times, in report order.
 enum Stage: String, CaseIterable, Codable {
-    case convert, dns, update, webkit
+    case convert, dns, update, refresh, webkit
 
     var title: String {
         switch self {
         case .convert: return "Parse + Safari conversion"
         case .dns: return "DNS blocklist build"
-        case .update: return "Full update (`FilterUpdater.compile`)"
+        case .update: return "Update, empty container"
+        case .refresh: return "Refresh, no list changed"
         case .webkit: return "WebKit compile (all shards)"
         }
     }
@@ -78,7 +79,8 @@ enum Stage: String, CaseIterable, Codable {
         switch self {
         case .convert: return "`FilterPipeline.run` over the content blocker lists, text already in memory"
         case .dns: return "`DNSBlocklistBuilder` over the DNS lists"
-        case .update: return "what the app runs after a download: read lists, convert, build DNS, write every file (cold, empty container)"
+        case .update: return "`FilterUpdater.compile` into a container with no previous outputs, as on first launch: read lists, convert, build DNS, write every file"
+        case .refresh: return "`FilterUpdater.compile` again on that container with the same lists, as in a routine refresh: everything is reconverted, but no output changed, so nothing is published. No load ledger is passed; the app consults it only for shards that changed"
         case .webkit: return "`WKContentRuleListStore` compiling each non-empty shard, as Safari does on reload"
         }
     }
@@ -88,9 +90,11 @@ struct CompileReport: Codable {
     var date: Date
     /// Measured iterations of every stage but WebKit, which has its own count.
     var iterations: Int
+    /// SHA-256 over the lists measured, so a report can refuse to compare different inputs.
+    var inputFingerprint: String
     /// Seconds per measured iteration, keyed by `Stage` raw value.
     var samples: [String: [Double]]
-    /// Peak physical footprint of the process after the first full update, before any WebKit work.
+    /// Peak physical footprint of the process over every measured stage, before any WebKit work.
     var peakMemoryBytes: UInt64
     var inputLines: Int
     var ruleCounts: [String: Int]

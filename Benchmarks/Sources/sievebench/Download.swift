@@ -51,15 +51,23 @@ func download(lists: [FilterListConfig], root: URL, retries: Int) async throws -
 func catalogLists(_ selection: String) throws -> [FilterListConfig] {
     switch selection {
     case "default": return FilterCatalog.defaults.filter(\.enabled)
-    case "all": return FilterCatalog.defaults
+    case "all": return FilterCatalog.defaults.map(enabled)
     default:
-        return try selection.split(separator: ",").map { id in
+        var seen = Set<String>()
+        return try selection.split(separator: ",").map(String.init).filter { seen.insert($0).inserted }.map { id in
             guard let list = FilterCatalog.defaults.first(where: { $0.id == id }) else {
                 throw BenchError("unknown list \(id); known: \(FilterCatalog.defaults.map(\.id).joined(separator: ", "))")
             }
-            return list
+            return enabled(list)
         }
     }
+}
+
+/// `FilterUpdater.download` skips disabled lists, and the catalog disables some by default.
+private func enabled(_ list: FilterListConfig) -> FilterListConfig {
+    var list = list
+    list.enabled = true
+    return list
 }
 
 struct BenchError: Error, CustomStringConvertible {

@@ -20,8 +20,20 @@ struct MarkdownReport {
         var lines: [String] = []
         lines.append("## List benchmark")
         lines.append("")
-        if let note {
-            lines.append("> \(note)")
+        var warnings: [String] = []
+        if let note { warnings.append(note) }
+        if let failed = download?.lists.filter({ $0.error != nil }), !failed.isEmpty {
+            warnings.append("⚠️ \(failed.count) list\(failed.count == 1 ? "" : "s") failed to download and \(failed.count == 1 ? "was" : "were") left out of the measurements: "
+                            + failed.map { "`\($0.id)`" }.joined(separator: ", ") + ".")
+        }
+        // Different inputs (e.g. a re-run that downloaded newer lists) make timings incomparable.
+        let fingerprints = Set((base + head).map(\.inputFingerprint))
+        let comparable = fingerprints.count == 1
+        if !base.isEmpty, !comparable {
+            warnings.append("⚠️ Base and head were measured on different list contents, so the changes aren't shown.")
+        }
+        for warning in warnings {
+            lines.append("> \(warning)")
             lines.append("")
         }
         let webkitRuns = samples(head, .webkit).count
@@ -29,7 +41,7 @@ struct MarkdownReport {
         if base.isEmpty {
             lines.append("Results for \(headLabel) (median of \(runs), lower is better). There was no base result to compare with.")
         } else {
-            lines.append("\(baseLabel) → \(headLabel), median of \(runs) each on the same downloaded lists; lower is better. "
+            lines.append("\(baseLabel) → \(headLabel), median of \(runs) each\(comparable ? " on the same downloaded lists" : ""); lower is better. "
                          + "Changes under \(format(threshold))% or \(Int(minimumDelta * 1000)) ms count as noise.")
         }
         lines.append("")
@@ -49,22 +61,27 @@ struct MarkdownReport {
                 lines.append("| \(stage.title) | – | \(duration(headMedian)) | new | \(range) |")
             } else {
                 let baseMedian = median(baseSamples)
-                let (text, regressed) = change(from: baseMedian, to: headMedian, absoluteFloor: minimumDelta)
+                var (text, regressed) = comparable ? change(from: baseMedian, to: headMedian, absoluteFloor: minimumDelta) : ("–", false)
+                // One run each, in a fixed order: a direction, not a measurement to flag.
+                if comparable, min(baseSamples.count, headSamples.count) < 2 {
+                    text = change(from: baseMedian, to: headMedian, absoluteFloor: .infinity).0 + " (1 run)"
+                    regressed = false
+                }
                 if regressed { regressions += 1 }
                 lines.append("| \(stage.title) | \(duration(baseMedian)) | \(duration(headMedian)) | \(text) | \(range) |")
             }
         }
         let headMemory = head.map(\.peakMemoryBytes).max() ?? 0
         if base.isEmpty {
-            lines.append("| Peak memory (full update) | \(megabytes(headMemory)) | |")
+            lines.append("| Peak memory, before WebKit | \(megabytes(headMemory)) | |")
         } else {
             let baseMemory = base.map(\.peakMemoryBytes).max() ?? 0
-            let (text, regressed) = change(from: Double(baseMemory), to: Double(headMemory), absoluteFloor: 1_048_576)
+            let (text, regressed) = comparable ? change(from: Double(baseMemory), to: Double(headMemory), absoluteFloor: 1_048_576) : ("–", false)
             if regressed { regressions += 1 }
-            lines.append("| Peak memory (full update) | \(megabytes(baseMemory)) | \(megabytes(headMemory)) | \(text) | |")
+            lines.append("| Peak memory, before WebKit | \(megabytes(baseMemory)) | \(megabytes(headMemory)) | \(text) | |")
         }
         lines.append("")
-        if !base.isEmpty {
+        if !base.isEmpty, comparable {
             lines.append(regressions == 0 ? "No stage got slower beyond the noise threshold."
                                           : "**\(regressions) measurement\(regressions == 1 ? "" : "s") got worse beyond the noise threshold.** Shared CI runners are noisy, so rerun the job before acting on a small change.")
             lines.append("")
@@ -76,7 +93,8 @@ struct MarkdownReport {
         lines.append("<details><summary>What each stage measures</summary>")
         lines.append("")
         for stage in Stage.allCases { lines.append("- **\(stage.title)**: \(stage.detail).") }
-        lines.append("- **Peak memory**: the process's peak physical footprint after its first full update, before any WebKit work.")
+        lines.append("- **Peak memory**: the benchmark process's peak physical footprint across every stage above except WebKit. It covers the standalone conversion and DNS build as well as the updates.")
+        lines.append("- **(1 run)**: a stage measured once per side, always base first. Its change shows a direction only and is never flagged.")
         lines.append("")
         lines.append("</details>")
         return lines.joined(separator: "\n") + "\n"
@@ -85,25 +103,27 @@ struct MarkdownReport {
     private func outputSection() -> [String] {
         guard let headOutput = head.first else { return [] }
         let baseOutput = base.first
-        var rows: [(String, Int, Int?)] = [("Input lines", headOutput.inputLines, baseOutput?.inputLines)]
-        for shard in headOutput.ruleCounts.keys.sorted() {
-            rows.append(("Safari rules: \(shard)", headOutput.ruleCounts[shard] ?? 0, baseOutput?.ruleCounts[shard]))
+        // (name, head, base): nil means the revision has no such count; the outer nil, no base at all.
+        var rows: [(String, Int?, Int??)] = [("Input lines", headOutput.inputLines, baseOutput.map { $0.inputLines })]
+        for shard in Set(headOutput.ruleCounts.keys).union(baseOutput.map { Array($0.ruleCounts.keys) } ?? []).sorted() {
+            rows.append(("Safari rules: \(shard)", headOutput.ruleCounts[shard], baseOutput.map { $0.ruleCounts[shard] }))
         }
-        rows.append(("Advanced rules", headOutput.advancedRules, baseOutput?.advancedRules))
-        rows.append(("DNS domains", headOutput.dnsDomains, baseOutput?.dnsDomains))
-        rows.append(("Unsupported rules", headOutput.unsupported, baseOutput?.unsupported))
+        rows.append(("Advanced rules", headOutput.advancedRules, baseOutput.map { $0.advancedRules }))
+        rows.append(("DNS domains", headOutput.dnsDomains, baseOutput.map { $0.dnsDomains }))
+        rows.append(("Unsupported rules", headOutput.unsupported, baseOutput.map { $0.unsupported }))
 
-        let changed = rows.filter { $0.2 != nil && $0.2 != $0.1 }.count
-        var lines = ["<details><summary>Output\(baseOutput == nil ? "" : changed == 0 ? " (identical)" : " (\(changed) count\(changed == 1 ? "" : "s") changed)")</summary>", ""]
-        if let _ = baseOutput {
+        func cell(_ value: Int?) -> String { value.map(count) ?? "–" }
+        var lines: [String]
+        if baseOutput != nil {
+            let changed = rows.filter { $0.2! != $0.1 }.count
+            lines = ["<details><summary>Output counts\(changed == 0 ? " (unchanged)" : " (\(changed) changed)")</summary>", ""]
             lines += ["| | Base | Head |", "|---|---:|---:|"]
             for (name, head, base) in rows {
-                let marker = base != nil && base != head ? " ⚠️" : ""
-                lines.append("| \(name) | \(base.map(count) ?? "–") | \(count(head))\(marker) |")
+                lines.append("| \(name) | \(cell(base!)) | \(cell(head))\(base! != head ? " ⚠️" : "") |")
             }
         } else {
-            lines += ["| | Count |", "|---|---:|"]
-            for (name, head, _) in rows { lines.append("| \(name) | \(count(head)) |") }
+            lines = ["<details><summary>Output counts</summary>", "", "| | Count |", "|---|---:|"]
+            for (name, head, _) in rows { lines.append("| \(name) | \(cell(head)) |") }
         }
         lines += ["", "</details>", ""]
         return lines

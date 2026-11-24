@@ -8,12 +8,13 @@ The **Benchmark** workflow (`.github/workflows/benchmark.yml`) runs it on every 
 
 | Stage | What runs |
 |---|---|
-| Download | `FilterUpdater.download` for each list. All lists are fetched at once, as in the app. |
+| Download | `FilterUpdater.download` for each list. All lists are fetched at once, as in the app. Lists you name with `--lists` are downloaded even if the catalog disables them. |
 | Parse + Safari conversion | `FilterPipeline.run` over the content blocker lists, with the text already in memory. |
 | DNS blocklist build | `DNSBlocklistBuilder` over the DNS lists. |
-| Full update | `FilterUpdater.compile` into an empty container: read the lists, convert them, build the DNS list and write every file. This is what the app runs after a download. |
+| Update, empty container | `FilterUpdater.compile` into a container with no previous outputs, as on first launch: read the lists, convert them, build the DNS list and write every file. |
+| Refresh, no list changed | `FilterUpdater.compile` again on that container with the same lists, as in a routine refresh. Everything is reconverted, but no output changes, so nothing is published. No load ledger is passed, because the app only consults it for shards that changed. |
 | WebKit compile | `WKContentRuleListStore` compiling each non-empty shard. This is the work Safari does when a blocker reloads. |
-| Peak memory | The process's peak physical footprint after its first full update. |
+| Peak memory | The benchmark process's peak physical footprint across every stage except WebKit. |
 
 It also records output counts: input lines, Safari rules per shard, advanced rules, DNS domains and unsupported rules. A change in these counts means the change affects conversion output, not just speed.
 
@@ -45,7 +46,11 @@ With the default lists, WebKit takes one to three minutes per compile. Pass `--w
 
 - **The harness comes from the PR.** This directory is a separate package that depends on `../Packages/SieveKit` by path. The workflow copies the PR's `Benchmarks/` into a checkout of the base branch, so both sides run the same harness against their own SieveKit. If the PR changes a SieveKit API that the harness uses, the base build fails and only the PR is measured. The report says so.
 - **Both sides use the same lists.** The lists are downloaded once and shared, so publisher updates between runs don't skew the comparison.
-- **Rounds alternate between base and head.** Each side gets 2 rounds of 4 measured iterations, after 1 warm-up iteration per round. WebKit runs once per side. A slow period on the runner then affects both sides.
+  - Each result records a fingerprint of the list contents it measured. The report shows no changes if base and head fingerprints differ.
+  - If a list targets a shard the base branch doesn't have, the base side fails rather than skipping that list, and only the PR is reported.
+  - Lists that failed to download are named at the top of the report.
+- **Rounds alternate between base and head.** Each side gets 2 rounds of 4 measured iterations, after 1 warm-up iteration per round. The second round runs the sides in the opposite order, so a slow period on the runner affects both sides.
+- **WebKit runs once per side**, base first, each time with a new, empty rule list store. Its change is labelled "(1 run)" and is never flagged, because a single pair in a fixed order only shows a direction.
 - **The report compares medians.** A change counts as a regression only if it is at least 10% and at least 20 ms (1 MB for memory). It is marked 🔺. Shared runners are noisy, so rerun the job before acting on a small change. The workflow never fails because of a regression.
 
 The raw JSON results and the report are uploaded as the `list-benchmark` artifact.
