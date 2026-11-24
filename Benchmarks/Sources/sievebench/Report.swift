@@ -39,31 +39,31 @@ struct MarkdownReport {
         let webkitRuns = samples(head, .webkit).count
         let runs = "\(head.reduce(0) { $0 + $1.iterations }) runs" + (webkitRuns > 0 ? " (WebKit: \(webkitRuns))" : "")
         if base.isEmpty {
-            lines.append("Results for \(headLabel) (median of \(runs), lower is better). There was no base result to compare with.")
+            lines.append("Results for \(headLabel) (mean of \(runs), lower is better). There was no base result to compare with.")
         } else {
-            lines.append("\(baseLabel) → \(headLabel), median of \(runs) each\(comparable ? " on the same downloaded lists" : ""); lower is better. "
+            lines.append("\(baseLabel) → \(headLabel), mean of \(runs) each\(comparable ? " on the same downloaded lists" : ""); lower is better. "
                          + "Changes under \(format(threshold))% or \(Int(minimumDelta * 1000)) ms count as noise.")
         }
         lines.append("")
-        lines.append(base.isEmpty ? "| Stage | Median ± σ | p99 |" : "| Stage | Base (median ± σ) | Head (median ± σ) | Change (median) | Change (p99) |")
+        lines.append(base.isEmpty ? "| Stage | Mean ± σ | p99 |" : "| Stage | Base (mean ± σ) | Head (mean ± σ) | Change (mean) | Change (p99) |")
         lines.append(base.isEmpty ? "|---|---:|---:|" : "|---|---:|---:|---:|---:|")
 
         var regressions = 0
         for stage in Stage.allCases {
             let headSamples = samples(head, stage)
             guard !headSamples.isEmpty else { continue }
-            let headMedian = median(headSamples)
+            let headMean = mean(headSamples)
             let baseSamples = samples(base, stage)
             if base.isEmpty {
                 lines.append("| \(stage.title) | \(spread(headSamples)) | \(headSamples.count > 1 ? duration(percentile(headSamples, 99)) : "–") |")
             } else if baseSamples.isEmpty {
                 lines.append("| \(stage.title) | – | \(spread(headSamples)) | new | – |")
             } else {
-                let baseMedian = median(baseSamples)
-                var (text, regressed) = comparable ? change(from: baseMedian, to: headMedian, absoluteFloor: minimumDelta) : ("–", false)
+                let baseMean = mean(baseSamples)
+                var (text, regressed) = comparable ? change(from: baseMean, to: headMean, absoluteFloor: minimumDelta) : ("–", false)
                 // One run each, in a fixed order: a direction, not a measurement to flag.
                 if comparable, min(baseSamples.count, headSamples.count) < 2 {
-                    text = change(from: baseMedian, to: headMedian, absoluteFloor: .infinity).0 + " (1 run)"
+                    text = change(from: baseMean, to: headMean, absoluteFloor: .infinity).0 + " (1 run)"
                     regressed = false
                 }
                 if regressed { regressions += 1 }
@@ -100,8 +100,8 @@ struct MarkdownReport {
         lines.append("")
         for stage in Stage.allCases { lines.append("- **\(stage.title)**: \(stage.detail).") }
         lines.append("- **Peak memory**: the benchmark process's peak physical footprint across every stage above except WebKit. It covers the standalone conversion and DNS build as well as the updates.")
-        lines.append("- **σ**: the standard deviation of the runs, so median ± σ shows the typical spread. It's left out for a stage measured once.")
-        lines.append("- **p99**: the 99th percentile of the runs, interpolated. With only a few runs per side it is close to the slowest run, so it shows how bad the slow runs got and is never flagged; only the median change is.")
+        lines.append("- **σ**: the standard deviation of the runs, so mean ± σ shows the typical spread. It's left out for a stage measured once.")
+        lines.append("- **p99**: the 99th percentile of the runs, interpolated. With only a few runs per side it is close to the slowest run, so it shows how bad the slow runs got and is never flagged; only the mean change is.")
         lines.append("- **(1 run)**: a stage measured once per side, always base first. Its change shows a direction only and is never flagged.")
         lines.append("")
         lines.append("</details>")
@@ -183,27 +183,24 @@ func percentile(_ values: [Double], _ p: Double) -> Double {
     return sorted[lower] + (sorted[upper] - sorted[lower]) * (rank - Double(lower))
 }
 
+func mean(_ values: [Double]) -> Double { values.reduce(0, +) / Double(values.count) }
+
 /// Sample standard deviation (n − 1).
 func standardDeviation(_ values: [Double]) -> Double {
     guard values.count > 1 else { return 0 }
-    let mean = values.reduce(0, +) / Double(values.count)
-    return (values.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / Double(values.count - 1)).squareRoot()
+    let center = mean(values)
+    return (values.reduce(0) { $0 + ($1 - center) * ($1 - center) } / Double(values.count - 1)).squareRoot()
 }
 
-/// "4.73 s ± 0.21 s": the median and one standard deviation, in the median's unit.
+/// "4.73 s ± 0.21 s": the mean and one standard deviation, in the mean's unit.
 private func spread(_ values: [Double]) -> String {
-    let center = median(values)
+    let center = mean(values)
     guard values.count > 1 else { return duration(center) }
     let sigma = standardDeviation(values)
     return center >= 1 ? String(format: "%.2f s ± %.2f s", center, sigma)
                        : String(format: "%.0f ms ± %.0f ms", center * 1000, sigma * 1000)
 }
 
-func median(_ values: [Double]) -> Double {
-    let sorted = values.sorted()
-    let mid = sorted.count / 2
-    return sorted.count % 2 == 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid]
-}
 
 private func format(_ value: Double) -> String { String(format: "%.1f", value) }
 

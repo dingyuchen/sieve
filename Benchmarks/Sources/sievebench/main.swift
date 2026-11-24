@@ -81,7 +81,7 @@ do {
                                        webkitIterations: try args.int("webkit-iterations", default: 1))
         for stage in Stage.allCases {
             guard let samples = report.samples[stage.rawValue] else { continue }
-            log(String(format: "  %@: median %.3fs (min %.3fs, max %.3fs)", stage.rawValue, median(samples), samples.min()!, samples.max()!))
+            log(String(format: "  %@: mean %.3fs ± %.3fs (p99 %.3fs)", stage.rawValue, mean(samples), standardDeviation(samples), percentile(samples, 99)))
         }
         log(String(format: "  peak memory %.1f MB", Double(report.peakMemoryBytes) / 1_048_576))
         try write(report, to: args.one("out"))
