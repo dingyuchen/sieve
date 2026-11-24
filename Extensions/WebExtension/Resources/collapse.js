@@ -59,15 +59,17 @@ const SieveCollapse = (() => {
   const AD_ATTRIBUTES = ["data-ad", "data-ad-slot", "data-ad-unit", "data-adunit", "data-ad-unit-path",
     "data-ad-client", "data-ad-type", "data-google-query-id"];
   // Cheap selector to narrow the elements isAdSlot() looks at.
-  const AD_PREFILTER = ['[id*="ad" i]', '[class*="ad" i]', '[class*="dfp" i]', '[aria-label="advertisement" i]',
-    '[data-type="ad" i]', '[data-type="ads" i]', '[data-widget-type="ad" i]', '[data-widget-type="ads" i]',
+  const AD_DATA_ATTRIBUTES = ["data-type", "data-widget-type", "data-module", "data-component"];
+  const AD_PREFILTER = ['[id*="ad" i]', '[class*="ad" i]', '[id*="dfp" i]', '[class*="dfp" i]', '[aria-label="advertisement" i]',
+    ...AD_DATA_ATTRIBUTES.flatMap((name) => [`[${name}="ad" i]`, `[${name}="ads" i]`]),
     ...AD_ATTRIBUTES.map((name) => `[${name}]`)].join(", ");
   // An "Advertisement" label (text or ::before) doesn't count as something to show.
   const AD_LABEL = /\b(advertisements?|advertising|adverts?|ads?|sponsored|anzeige|werbung|publicit[ée]|publicidad|pubblicit[àa])\b/gi;
   const FORM_CONTROLS = new Set(["BUTTON", "INPUT", "SELECT", "TEXTAREA"]);
   // A placeholder is a container. These show (or load) something themselves; a blocked image or
-  // frame is collapsed by the checks above instead.
-  const REPLACED_TAGS = new Set(["IMG", "PICTURE", "IFRAME", "VIDEO", "AUDIO", "CANVAS", "OBJECT", "EMBED", "INPUT", "SELECT", "TEXTAREA", "BUTTON"]);
+  // frame is collapsed by the checks above instead. A link is never one either: a footer's
+  // "Advertising" link is marked like an ad slot and its only text looks like an ad label.
+  const REPLACED_TAGS = new Set(["IMG", "PICTURE", "IFRAME", "VIDEO", "AUDIO", "CANVAS", "OBJECT", "EMBED", "INPUT", "SELECT", "TEXTAREA", "BUTTON", "A"]);
 
   const tokensOf = (s) => s.replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/);
   const sized = (node, min) => { const r = node.getBoundingClientRect(); return r.width > min && r.height > min; };
@@ -121,6 +123,7 @@ const SieveCollapse = (() => {
       if (tag === "iframe") { if ((isWebURL(node.src) || frameShows(node)) && sized(node, 2)) return true; continue; }
       if (["video", "canvas", "svg", "object", "embed"].includes(tag)) { if (sized(node, 16)) return true; continue; }
       if (FORM_CONTROLS.has(node.tagName)) return true;
+      if (tag === "a" && node.hasAttribute("href") && node.textContent.trim()) return true;
       const style = getComputedStyle(node);
       if (style.display === "none") continue;
       for (const image of [style.backgroundImage, style.maskImage, style.webkitMaskImage]) {

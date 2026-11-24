@@ -206,3 +206,15 @@ test("images marked with an ad class, and placeholders holding a loading image, 
   await tick(40);
   assert.deepEqual(collapsed(w), []);
 });
+
+test("an 'Advertising' link, or a slot holding one, is kept; dfp and data-module slots are found", async () => {
+  const w = await load(`<!doctype html><body><p>Text</p>
+    <footer><a id="link" class="footer-advertising" href="/advertise" style="min-height: 40px">Advertising</a></footer>
+    <div id="links" class="ad-links" style="min-height: 40px"><a href="/advertise">Advertising</a></div>
+    <div id="dfp-top" style="min-height: 90px"></div>
+    <div id="module" data-module="ads" style="min-height: 90px"></div></body>`);
+  withLayout(w);
+  w.SieveCollapse.watch({ frameGraceMs: 10 }).activate();
+  await tick(40);
+  assert.deepEqual(collapsed(w), ["dfp-top", "module"]);
+});
