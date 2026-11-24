@@ -125,3 +125,54 @@ test("a frame that loaded, a lazy frame and a frame without a web URL are left a
   await tick(40);
   assert.deepEqual(collapsed(w), []);
 });
+
+test("an image that recovers before activate is not collapsed on activate", async () => {
+  const w = await load(PAGE);
+  const c = w.SieveCollapse.watch();
+  const img = w.document.getElementById("ad");
+  fail(w, "ad");
+  await tick();
+  Object.defineProperty(img, "naturalWidth", { value: 300 });  // a retry succeeded
+  img.dispatchEvent(new w.Event("load"));
+  c.activate();
+  assert.deepEqual(collapsed(w), []);
+});
+
+test("a wrapper hidden for one image is shown again when another image in it loads", async () => {
+  const w = await load(`<!doctype html><body><p>Text</p><div id="wrap"><img id="a" src="https://ads.example/a.png"><img id="b" src="https://ads.example/b.png"></div></body>`);
+  w.SieveCollapse.watch().activate();
+  fail(w, "a");
+  await tick();
+  fail(w, "b");
+  await tick();
+  assert.deepEqual(collapsed(w), ["wrap", "a", "b"]);
+  w.document.getElementById("a").dispatchEvent(new w.Event("load"));
+  assert.deepEqual(collapsed(w), ["b"]);
+});
+
+test("a collapsed wrapper is shown again when the page adds content to it", async () => {
+  const w = await load(PAGE);
+  w.SieveCollapse.watch().activate();
+  fail(w, "ad");
+  await tick();
+  w.document.getElementById("inner").appendChild(w.document.createTextNode("Late content"));
+  await tick();
+  assert.deepEqual(collapsed(w), ["link", "ad"]);
+  w.document.getElementById("inner").appendChild(w.document.createElement("script"));
+  await tick();
+  assert.deepEqual(collapsed(w), ["link", "ad"]);
+});
+
+test("stop restores collapsed elements the page had detached", async () => {
+  const w = await load(PAGE);
+  const c = w.SieveCollapse.watch();
+  c.activate();
+  fail(w, "ad");
+  await tick();
+  const outer = w.document.getElementById("outer");
+  outer.remove();
+  c.stop();
+  w.document.body.appendChild(outer);
+  assert.deepEqual(collapsed(w), []);
+  assert.equal(outer.style.display, "");
+});

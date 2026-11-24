@@ -52,34 +52,58 @@ const SieveCollapse = (() => {
 
   function watch(options = {}) {
     const graceMs = options.frameGraceMs ?? FRAME_GRACE_MS;
-    const saved = new WeakMap();      // element → its own inline display value
+    const saved = new WeakMap();      // hidden element → its own inline display value
+    const hiddenRefs = new Set();     // WeakRefs to hidden elements, so stop() reaches detached ones
+    const refOf = new WeakMap();      // hidden element → its entry in hiddenRefs
+    const wrappers = new WeakSet();   // hidden elements that were hidden only for what they hold
     const collapsed = new WeakMap();  // blocked element → elements hidden because of it
     const pendingFrames = new Set();  // frames with a web URL that have not fired load
     const lazySeen = new WeakSet();
     let state = "waiting";            // waiting → active | stopped
-    let queue = [];
+    let queue = new Map();            // blocked element → recheck, while waiting for activate()
+    let hiddenWrappers = 0;
     let pageLoaded = false;
     let lazyObserver = null;
     let mutations = null;
 
-    function hide(el) {
-      if (el.hasAttribute("data-sieve-collapsed")) return;
+    function hide(el, isWrapper) {
+      if (saved.has(el)) return;
       saved.set(el, [el.style.getPropertyValue("display"), el.style.getPropertyPriority("display")]);
+      if (typeof WeakRef === "function") {
+        const ref = new WeakRef(el);
+        refOf.set(el, ref);
+        hiddenRefs.add(ref);
+        // Drop entries for hidden elements the page has discarded and the engine collected.
+        if (hiddenRefs.size % 256 === 0) for (const r of hiddenRefs) if (!r.deref()) hiddenRefs.delete(r);
+      }
+      if (isWrapper) { wrappers.add(el); hiddenWrappers++; }
       el.style.setProperty("display", "none", "important");
       el.setAttribute("data-sieve-collapsed", "");
     }
 
     function show(el) {
-      const [value, priority] = saved.get(el) || ["", ""];
+      if (!saved.has(el)) return;  // never hidden, or already shown
+      const [value, priority] = saved.get(el);
       if (value) el.style.setProperty("display", value, priority);
       else el.style.removeProperty("display");
       el.removeAttribute("data-sieve-collapsed");
       saved.delete(el);
+      hiddenRefs.delete(refOf.get(el));
+      refOf.delete(el);
+      if (wrappers.has(el)) { wrappers.delete(el); hiddenWrappers--; }
     }
 
-    function collapse(el) {
+    // Shows every wrapper hidden around `node`, including ones another blocked element hid.
+    function showWrappersAround(node) {
+      for (let el = node.parentElement; el; el = el.parentElement) {
+        if (wrappers.has(el)) show(el);
+      }
+    }
+
+    // `recheck` confirms the element is still blocked when it was found before activate().
+    function collapse(el, recheck) {
       if (state === "stopped" || !el.isConnected || collapsed.has(el)) return;
-      if (state === "waiting") { queue.push(el); return; }
+      if (state === "waiting") { queue.set(el, recheck); return; }
       const chain = [el];
       let node = el;
       for (let i = 0; i < MAX_WRAPPERS; i++) {
@@ -89,19 +113,29 @@ const SieveCollapse = (() => {
         chain.push(parent);
         node = parent;
       }
-      chain.forEach(hide);
+      chain.forEach((el, i) => hide(el, i > 0));
       collapsed.set(el, chain);
     }
 
     function restore(el) {
+      queue.delete(el);
       const chain = collapsed.get(el);
       if (!chain) return;
       collapsed.delete(el);
       chain.forEach(show);
+      showWrappersAround(el);
     }
 
+    function forgetFrame(frame) {
+      pendingFrames.delete(frame);
+      if (lazyObserver) lazyObserver.unobserve(frame);
+    }
+
+    const frameStillBlocked = (frame) => () => pendingFrames.has(frame) && frameLooksBlocked(frame);
+
     function checkFrame(frame) {
-      if (!pendingFrames.has(frame) || !frame.isConnected) return;
+      if (!pendingFrames.has(frame)) return;
+      if (!frame.isConnected) { forgetFrame(frame); return; }
       // A lazy frame below the fold has not been asked to load yet; judge it once it is in view.
       if ((frame.getAttribute("loading") || "").toLowerCase() === "lazy" && !lazySeen.has(frame)) {
         if (typeof IntersectionObserver !== "function") return;
@@ -116,7 +150,7 @@ const SieveCollapse = (() => {
         lazyObserver.observe(frame);
         return;
       }
-      if (frameLooksBlocked(frame)) collapse(frame);
+      if (frameLooksBlocked(frame)) collapse(frame, frameStillBlocked(frame));
     }
 
     function trackFrame(frame) {
@@ -133,18 +167,40 @@ const SieveCollapse = (() => {
       else if (node.firstElementChild) node.querySelectorAll("iframe").forEach(trackFrame);
     }
 
+    const isContent = (node) => (node.nodeType === 3 && node.data.trim() !== "")
+      || (node.nodeType === 1 && !INVISIBLE_TAGS.has(node.tagName));
+
+    function onMutations(records) {
+      let removed = false;
+      for (const record of records) {
+        if (record.type === "attributes") {
+          if (record.target.tagName === "IFRAME") trackFrame(record.target);
+          continue;
+        }
+        record.addedNodes.forEach(trackFramesIn);
+        if (record.removedNodes.length) removed = true;
+        // The page put something into a collapsed wrapper: it is no longer empty.
+        if (hiddenWrappers > 0 && Array.from(record.addedNodes).some(isContent)) {
+          if (wrappers.has(record.target)) show(record.target);
+          showWrappersAround(record.target);
+        }
+      }
+      if (removed) for (const frame of pendingFrames) if (!frame.isConnected) forgetFrame(frame);
+    }
+
     function onError(event) {
       const img = event.target;
       if (!(img instanceof HTMLImageElement)) return;
       const url = img.currentSrc || img.src;
       if (!isWebURL(url)) return;
+      const stillBlocked = () => imageWasBlocked(img, url);
       // Wait for the page's own onerror handler, which may swap in a fallback image.
-      setTimeout(() => { if (imageWasBlocked(img, url)) collapse(img); }, 0);
+      setTimeout(() => { if (stillBlocked()) collapse(img, stillBlocked); }, 0);
     }
 
     function onLoad(event) {
       const el = event.target;
-      if (el instanceof HTMLIFrameElement) pendingFrames.delete(el);
+      if (el instanceof HTMLIFrameElement) forgetFrame(el);
       if (el instanceof HTMLImageElement || el instanceof HTMLIFrameElement) restore(el);
     }
 
@@ -155,12 +211,7 @@ const SieveCollapse = (() => {
 
     document.addEventListener("error", onError, true);
     document.addEventListener("load", onLoad, true);
-    mutations = new MutationObserver((records) => {
-      for (const record of records) {
-        if (record.type === "attributes") { if (record.target.tagName === "IFRAME") trackFrame(record.target); }
-        else record.addedNodes.forEach(trackFramesIn);
-      }
-    });
+    mutations = new MutationObserver(onMutations);
     mutations.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ["src"] });
     if (document.readyState === "complete") {
       pageLoaded = true;
@@ -172,25 +223,27 @@ const SieveCollapse = (() => {
     }
 
     return {
-      // Start collapsing, including anything found while waiting for the page's rules.
+      // Start collapsing, including anything found while waiting for the page's rules that is
+      // still blocked now.
       activate() {
         if (state !== "waiting") return;
         state = "active";
         const found = queue;
-        queue = [];
-        found.forEach(collapse);
+        queue = new Map();
+        for (const [el, recheck] of found) if (recheck()) collapse(el, recheck);
       },
       // Undo everything and stop watching (for example on an allowlisted site).
       stop() {
         state = "stopped";
-        queue = [];
+        queue = new Map();
         document.removeEventListener("error", onError, true);
         document.removeEventListener("load", onLoad, true);
         window.removeEventListener("load", onPageLoad);
         mutations.disconnect();
         if (lazyObserver) lazyObserver.disconnect();
         pendingFrames.clear();
-        document.querySelectorAll("[data-sieve-collapsed]").forEach((el) => { if (saved.has(el)) show(el); });
+        for (const ref of hiddenRefs) { const el = ref.deref(); if (el) show(el); }
+        hiddenRefs.clear();
       },
     };
   }
