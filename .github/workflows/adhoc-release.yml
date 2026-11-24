@@ -1,0 +1,60 @@
+name: Ad Hoc Release
+
+on:
+  push:
+    branches: [release]
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Verify and publish the locally built IPA
+        working-directory: distribution
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          test -s Sieve.ipa
+          if ! sha256sum Sieve.ipa | cmp -s - Sieve.ipa.sha256; then
+            echo "::error::Sieve.ipa does not match Sieve.ipa.sha256"
+            exit 1
+          fi
+          source_sha=$(cat source-commit.txt)
+          if [[ ! $source_sha =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::source-commit.txt must contain the full source commit SHA"
+            exit 1
+          fi
+
+          tag="adhoc-${GITHUB_SHA:0:12}"
+          assets=(Sieve.ipa Sieve.ipa.sha256)
+          if status=$(gh release view "$tag" --json isDraft,assets \
+            --jq 'if .isDraft then "draft" elif any(.assets[]; .name == "Sieve.ipa") and any(.assets[]; .name == "Sieve.ipa.sha256") then "published" else "missing-assets" end'); then
+            case "$status" in
+              draft)
+                gh release upload "$tag" "${assets[@]}" --clobber
+                gh release edit "$tag" --draft=false --prerelease --latest=false
+                ;;
+              published)
+                echo "Release $tag already has both assets."
+                ;;
+              *)
+                echo "::error::Release $tag already exists without both assets"
+                exit 1
+                ;;
+            esac
+          else
+            gh release create "$tag" "${assets[@]}" \
+              --target "$GITHUB_SHA" --prerelease --latest=false \
+              --title "Sieve Ad Hoc (${source_sha:0:12})" \
+              --notes "Built from $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$source_sha for devices registered in the ad hoc provisioning profiles."
+          fi
