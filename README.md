@@ -89,6 +89,34 @@ Then set `DEVELOPMENT_TEAM` and run `xcodegen generate` again. All 8 targets tak
 
 An ad hoc build (Xcode calls it **Release Testing**) installs on registered devices without TestFlight or the App Store. You can register up to 100 devices of each type per membership year.
 
+### Builds from GitHub Releases
+
+Each push to `main` builds `Sieve.ipa` and attaches it to a separate [GitHub prerelease](https://github.com/dingyuchen/sieve/releases). Download the IPA and follow [the installation steps](#4-install) on a device included in the provisioning profiles.
+
+To enable signing in CI, set the repository's **Settings → Secrets and variables → Actions** values:
+
+| Type | Name | Value |
+|---|---|---|
+| Variable | `SIEVE_BUNDLE_ID` | The app's bundle ID |
+| Variable | `SIEVE_APP_GROUP` | The App Group shared by all eight targets |
+| Variable | `APPLE_TEAM_ID` | The Apple Developer Team ID |
+| Secret | `APPLE_DISTRIBUTION_P12_BASE64` | Base64 of the exported Apple Distribution certificate and private key (`.p12`) |
+| Secret | `APPLE_DISTRIBUTION_P12_PASSWORD` | The password used to export the `.p12` |
+| Secret | `APPLE_ADHOC_PROFILES_BASE64` | Base64 of a gzip-compressed tar with the eight `.mobileprovision` files at its root |
+
+Create an ad hoc profile for each bundle ID in [the target table](#2-set-your-identifiers). Select the same Apple Distribution certificate and registered devices for all eight profiles. When devices or signing assets change, regenerate the profiles and replace the secret.
+
+With only those eight files in `/path/to/profiles`, set the file-based secrets from macOS:
+
+```sh
+base64 -i /path/to/distribution.p12 | gh secret set APPLE_DISTRIBUTION_P12_BASE64
+COPYFILE_DISABLE=1 tar -czf - -C /path/to/profiles . | base64 | gh secret set APPLE_ADHOC_PROFILES_BASE64
+```
+
+If GitHub blocks tagging an older commit because its workflow files differ from the current default branch, set the optional `ADHOC_RELEASE_TOKEN` secret to a repository-scoped token with **Contents** and **Workflows** write access, then rerun the job. See [GitHub's release API permissions](https://docs.github.com/en/rest/releases/releases#create-a-release).
+
+### Local builds
+
 **You need:**
 
 - A paid Apple Developer Program membership. Free accounts can't create ad hoc profiles or use the Network Extension capability that DNS protection needs.
