@@ -12,9 +12,9 @@ options:
 
 settings:
   base:
-    SIEVE_BUNDLE_ID: com.example.sieve
-    SIEVE_APP_GROUP: group.com.example.sieve
-    DEVELOPMENT_TEAM: ""
+    SIEVE_BUNDLE_ID: com.ding.sieve
+    SIEVE_APP_GROUP: group.com.ding.sieve
+    DEVELOPMENT_TEAM: C8V2KT4W52
     CODE_SIGN_STYLE: Automatic
     SWIFT_VERSION: "5.0"
     MARKETING_VERSION: "1.0"

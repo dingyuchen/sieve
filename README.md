@@ -153,7 +153,7 @@ All eight targets must belong to the same App Group (`SIEVE_APP_GROUP`).
 
 The export folder contains `Sieve.ipa`.
 
-**From the command line:**
+**From the command line** (works in zsh, bash and fish; replace `ABCDE12345` with your Team ID):
 
 ```sh
 mkdir -p build
@@ -161,18 +161,11 @@ xcodebuild archive -project Sieve.xcodeproj -scheme Sieve -configuration Release
   -destination 'generic/platform=iOS' -archivePath build/Sieve.xcarchive \
   -allowProvisioningUpdates
 
-cat > build/ExportOptions.plist <<'EOF'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>method</key><string>release-testing</string>
-  <key>signingStyle</key><string>automatic</string>
-  <key>teamID</key><string>ABCDE12345</string>
-  <key>thinning</key><string>&lt;none&gt;</string>
-</dict>
-</plist>
-EOF
+plutil -create xml1 build/ExportOptions.plist
+plutil -insert method -string release-testing build/ExportOptions.plist
+plutil -insert signingStyle -string automatic build/ExportOptions.plist
+plutil -insert teamID -string ABCDE12345 build/ExportOptions.plist
+plutil -insert thinning -string '<none>' build/ExportOptions.plist
 
 xcodebuild -exportArchive -archivePath build/Sieve.xcarchive -exportPath build/adhoc \
   -exportOptionsPlist build/ExportOptions.plist -allowProvisioningUpdates
