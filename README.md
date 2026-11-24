@@ -64,6 +64,7 @@ Extensions/ContentBlocker Shared handler for the 5 content blocker targets
 Extensions/WebExtension   Native handler + Resources/ (manifest, content/background/popup JS)
 Extensions/PacketTunnel   DNS filtering tunnel
 WebExtensionTests/        Node + jsdom tests for scriptlets.js, procedural.js and collapse.js
+Benchmarks/               sievebench: times downloading and compiling the lists (run on every PR)
 project.yml               XcodeGen spec (the .xcodeproj is generated, not committed)
 ```
 
@@ -221,7 +222,13 @@ cd Packages/SieveKit
 swift run -c release sievectl convert --out /tmp/sieve general=easylist.txt privacy=easyprivacy.txt
 swift run -c release sievectl validate /tmp/sieve/general.json /tmp/sieve/privacy.json
 swift run -c release sievectl dns --out /tmp/dns.bin hosts.txt && swift run sievectl lookup /tmp/dns.bin ads.example.com
+
+# Time downloading and compiling the default lists (see Benchmarks/README.md)
+cd Benchmarks && swift build -c release
+.build/release/sievebench download --root /tmp/sieve-lists && .build/release/sievebench compile --root /tmp/sieve-lists
 ```
+
+The **Benchmark** workflow runs the same benchmark on every pull request, on both the PR and its base branch, and posts the comparison as a comment.
 
 During development these checks passed:
 
