@@ -8,9 +8,13 @@ import Foundation
 ///
 /// Layout (little endian):
 ///   "SVDN" | u32 version | u32 blockedCount | u32 allowedCount | u64[blocked] | u64[allowed]
+///
+/// Versions share the layout. Version 1 files had the user's allowlist baked into
+/// `allowed`; version 2 leaves it to the tunnel (live settings). Both load.
 public struct DNSBlocklist: Sendable {
     public static let magic: [UInt8] = Array("SVDN".utf8)
-    public static let version: UInt32 = 1
+    public static let version: UInt32 = 2
+    static let readableVersions: ClosedRange<UInt32> = 1...2
     static let headerSize = 16
 
     private let data: Data
@@ -22,7 +26,7 @@ public struct DNSBlocklist: Sendable {
     public init(data: Data) throws {
         guard data.count >= Self.headerSize, Array(data.prefix(4)) == Self.magic else { throw LoadError.badHeader }
         let version = data.readUInt32LE(at: 4)
-        guard version == Self.version else { throw LoadError.badHeader }
+        guard Self.readableVersions.contains(version) else { throw LoadError.badHeader }
         blockedCount = Int(data.readUInt32LE(at: 8))
         allowedCount = Int(data.readUInt32LE(at: 12))
         guard data.count == Self.headerSize + 8 * (blockedCount + allowedCount) else { throw LoadError.truncated }
@@ -34,6 +38,14 @@ public struct DNSBlocklist: Sendable {
     }
 
     public static let empty = try! DNSBlocklist(data: DNSBlocklistBuilder().build())
+
+    /// The format version in a file's header, or nil if it isn't a readable blocklist header.
+    public static func storedVersion(at url: URL) -> UInt32? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        guard let header = try? handle.read(upToCount: 8), header.count == 8, Array(header.prefix(4)) == magic else { return nil }
+        return header.readUInt32LE(at: 4)
+    }
 
     /// True if the name or any parent domain is blocked and none is allowlisted.
     public func isBlocked(_ name: String) -> Bool {

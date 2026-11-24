@@ -18,12 +18,9 @@ struct FiltersView: View {
             List {
                 ForEach(groups, id: \.title) { group in
                     Section {
-                        ForEach($model.settings.lists.filter { $0.wrappedValue.target == group.target }) { $list in
-                            FilterListRow(list: $list)
-                                .onChange(of: list.enabled) { _, _ in
-                                    hasPendingChanges = true
-                                    model.save()
-                                }
+                        ForEach(model.settings.lists.filter { $0.target == group.target }) { list in
+                            FilterListRow(list: binding(for: list))
+                                .deleteDisabled(!list.isCustom)  // built-in lists can only be switched off
                         }
                         .onDelete { offsets in delete(offsets, in: group.target) }
                     } header: {
@@ -58,21 +55,46 @@ struct FiltersView: View {
             }
             .sheet(isPresented: $showingAdd) {
                 AddFilterListView { list in
-                    model.settings.lists.append(list)
-                    model.save()
-                    hasPendingChanges = true
+                    commit { $0.append(list) }
                 }
             }
         }
+    }
+
+    /// Binds a row by list ID, not array position: positions shift when a list is deleted,
+    /// and a stale index-based binding crashes when SwiftUI reads it during the update.
+    private func binding(for list: FilterListConfig) -> Binding<FilterListConfig> {
+        Binding(
+            get: { model.settings.lists.first { $0.id == list.id } ?? list },
+            set: { newValue in
+                // The row only switches a list on or off; apply just that to the stored list.
+                commit { lists in
+                    guard let i = lists.firstIndex(where: { $0.id == list.id }) else { return }
+                    lists[i].enabled = newValue.enabled
+                }
+            }
+        )
     }
 
     private func delete(_ offsets: IndexSet, in target: FilterListConfig.Target) {
         let visible = model.settings.lists.filter { $0.target == target }
         let ids = offsets.map { visible[$0] }.filter(\.isCustom).map(\.id)
         guard !ids.isEmpty else { return }
-        model.settings.lists.removeAll { ids.contains($0.id) }
-        model.save()
-        hasPendingChanges = true
+        commit { $0.removeAll { ids.contains($0.id) } }
+    }
+
+    /// Applies a list edit to the stored lists only if it's saved (`persist` shows why not),
+    /// so "Apply changes" only ever offers to convert what's stored.
+    @discardableResult
+    private func commit(_ edit: (inout [FilterListConfig]) -> Void) -> Bool {
+        var changed = false
+        let saved = model.persist { settings in
+            let before = settings.lists
+            edit(&settings.lists)
+            changed = settings.lists != before
+        }
+        if saved, changed { hasPendingChanges = true }
+        return saved
     }
 }
 
@@ -98,7 +120,9 @@ private struct FilterListRow: View {
 }
 
 private struct AddFilterListView: View {
-    let onAdd: (FilterListConfig) -> Void
+    /// Returns whether the list was saved; the sheet stays open (keeping the entry) if not.
+    let onAdd: (FilterListConfig) -> Bool
+    @State private var saveFailed = false
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var urlText = ""
@@ -133,6 +157,11 @@ private struct AddFilterListView: View {
                     .labelsHidden()
                 }
             }
+            .alert("Couldn't save the list", isPresented: $saveFailed) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text("Sieve's settings couldn't be saved. Your entry is kept; try again in a moment.")
+            }
             .navigationTitle("Add Filter List")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -142,9 +171,9 @@ private struct AddFilterListView: View {
                         guard let url else { return }
                         let target: FilterListConfig.Target = BlockerShard(rawValue: targetKey).map { .contentBlocker($0) } ?? .dns
                         let title = name.trimmingCharacters(in: .whitespaces)
-                        onAdd(FilterListConfig(id: "custom-\(UUID().uuidString.prefix(8))", name: title.isEmpty ? (url.host() ?? "Custom list") : title,
-                                               url: url, target: target, enabled: true, isCustom: true))
-                        dismiss()
+                        let list = FilterListConfig(id: "custom-\(UUID().uuidString.prefix(8))", name: title.isEmpty ? (url.host() ?? "Custom list") : title,
+                                                    url: url, target: target, enabled: true, isCustom: true)
+                        if onAdd(list) { dismiss() } else { saveFailed = true }
                     }
                     .disabled(url == nil)
                 }

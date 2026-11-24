@@ -12,13 +12,26 @@ public enum ContentBlockerMerger {
     public static let placeholderJSON = #"[{"action":{"type":"block"},"trigger":{"url-filter":"^sieve-placeholder\\.invalid$"}}]"#
 
     public static func merge(base: URL, allowlist: [String], output: URL) throws -> URL {
-        let baseData = (try? Data(contentsOf: base, options: .alwaysMapped)) ?? Data()
+        // No shard yet (before the first conversion) means no rules; an unreadable or
+        // inaccessible one is an error, not "no rules", or Safari would silently load an empty
+        // blocker. So only a read that fails with "no such file" counts as missing.
+        let baseData: Data
+        do {
+            baseData = try Data(contentsOf: base, options: .alwaysMapped)
+        } catch where LoadLedger.isNoSuchFile(error) {
+            baseData = Data("[]".utf8)
+        }
         let extra = try ContentBlockerRule.allowlistRules(for: allowlist)
+        if extra.isEmpty {
+            // Nothing to append (the common case): validate in place, without copying a
+            // multi-megabyte shard, and hand Safari the file directly.
+            if try !arrayBodyRange(baseData).isEmpty { return base }
+            try Data(placeholderJSON.utf8).write(to: output, options: .atomic)
+            return output
+        }
         let merged = try merge(baseData: baseData, extraRules: extra)
         if merged.isEmpty {
             try Data(placeholderJSON.utf8).write(to: output, options: .atomic)
-        } else if extra.isEmpty {
-            return base  // nothing to append: hand Safari the shard file directly
         } else {
             try merged.write(to: output, options: .atomic)
         }
@@ -28,8 +41,9 @@ public enum ContentBlockerMerger {
     /// Returns the merged JSON array, or empty Data if the result has no rules.
     static func merge(baseData: Data, extraRules: [ContentBlockerRule]) throws -> Data {
         let extraJSON = try ContentBlockerRule.encode(extraRules)
-        let baseBody = arrayBody(baseData)
-        let extraBody = arrayBody(extraJSON)
+        // Slices share the (mapped) storage: the shard body is copied once, into `out`.
+        let baseBody = baseData[try arrayBodyRange(baseData)]
+        let extraBody = extraJSON[try arrayBodyRange(extraJSON)]
         if baseBody.isEmpty && extraBody.isEmpty { return Data() }
         var out = Data(capacity: baseBody.count + extraBody.count + 3)
         out.append(UInt8(ascii: "["))
@@ -40,16 +54,27 @@ public enum ContentBlockerMerger {
         return out
     }
 
-    /// The bytes between the outer `[` and `]`, trimmed; empty for `[]` or invalid input.
-    static func arrayBody(_ data: Data) -> Data {
+    public struct MalformedShardError: LocalizedError {
+        public var errorDescription: String? { "The rules file is damaged (not a JSON array of rules)." }
+    }
+
+    /// Where the bytes between the outer `[` and `]` are, trimmed; empty for `[]`. Throws for anything
+    /// else (e.g. a truncated or empty file) rather than treating it as "no rules", which
+    /// would let Safari load an empty blocker. A structural check only: the extension can't
+    /// afford to parse multi-megabyte rule lists, and the app writes shards atomically.
+    static func arrayBodyRange(_ data: Data) throws -> Range<Data.Index> {
         let isSpace: (UInt8) -> Bool = { $0 == 0x20 || $0 == 0x0A || $0 == 0x0D || $0 == 0x09 }
         guard let open = data.firstIndex(where: { !isSpace($0) }), data[open] == UInt8(ascii: "["),
               let close = data.lastIndex(where: { !isSpace($0) }), data[close] == UInt8(ascii: "]"), close > open
-        else { return Data() }
+        else { throw MalformedShardError() }
         var start = data.index(after: open)
         var end = close
         while start < end, isSpace(data[start]) { start = data.index(after: start) }
         while end > start, isSpace(data[data.index(before: end)]) { end = data.index(before: end) }
-        return data.subdata(in: start..<end)
+        // A non-empty body must hold objects: `{ ... }`.
+        if start < end, data[start] != UInt8(ascii: "{") || data[data.index(before: end)] != UInt8(ascii: "}") {
+            throw MalformedShardError()
+        }
+        return start..<end
     }
 }

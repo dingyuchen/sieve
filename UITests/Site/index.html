@@ -1,0 +1,56 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sieve test page</title>
+<script>window.sieveAdsEnabled = true;</script>
+<style>
+body{font:16px -apple-system,system-ui;margin:16px;color:#111;background:#fff}
+h1{font-size:22px;margin:0 0 4px}
+p.sub{color:#666;margin:0 0 12px;font-size:14px}
+table{width:100%;border-collapse:collapse;font-size:15px}
+td{padding:9px 6px;border-bottom:1px solid #e5e5ea;vertical-align:top}
+td.s{text-align:right;font-weight:600;white-space:nowrap}
+.blocked{color:#1a7f37}.shown{color:#c62828}.wait{color:#888}
+.ad{margin:12px 0;padding:14px;border-radius:12px;background:#ffe9a8;border:2px dashed #e0a800;font-weight:600}
+</style></head>
+<body>
+<h1>Sieve test page</h1>
+<p class="sub">Green = Sieve blocked it. Red = it got through.</p>
+<table>
+<tr><td>Filter list · network (adsbygoogle.js)</td><td class="s wait" id="t-list">…</td></tr>
+<tr><td>Custom filter list · element hiding</td><td class="s wait" id="t-clist">…</td></tr>
+<tr><td>My Rules · network (/sieve-ad-pixel.gif)</td><td class="s wait" id="t-user">…</td></tr>
+<tr><td>My Rules · element hiding (Safari)</td><td class="s wait" id="t-css">…</td></tr>
+<tr><td>My Rules · :has-text() (Sieve Advanced)</td><td class="s wait" id="t-proc">…</td></tr>
+<tr><td>My Rules · scriptlet (Sieve Advanced)</td><td class="s wait" id="t-js">…</td></tr>
+</table>
+<div class="ad sieve-test-banner" id="e-css">AD BANNER · hidden by <code>##.sieve-test-banner</code></div>
+<div class="ad sieve-custom-list-banner" id="e-clist">PROMO · hidden by custom list <code>##.sieve-custom-list-banner</code></div>
+<p class="ad" id="e-proc">Sponsored · removed by <code>:has-text(Sponsored)</code></p>
+<p class="sub" id="summary" style="font:12px ui-monospace,monospace">…</p>
+<script>
+const set = (id, blocked, yes = "BLOCKED", no = "SHOWN") => {
+  const el = document.getElementById(id);
+  el.textContent = blocked ? yes : no;
+  el.className = "s " + (blocked ? "blocked" : "shown");
+  document.getElementById("summary").textContent = "summary " + ["list","clist","user","css","proc","js"].map(k => k + "=" + document.getElementById("t-" + k).textContent).join(" ");
+};
+const ext = document.createElement("script");
+ext.src = "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js";
+ext.onload = () => set("t-list", false, "", "LOADED");
+ext.onerror = () => set("t-list", true);
+document.head.appendChild(ext);
+const img = new Image();
+img.onload = () => set("t-user", false, "", "LOADED");
+img.onerror = () => set("t-user", true);
+img.src = "/sieve-ad-pixel.gif?" + Date.now();
+const hidden = (id) => { const e = document.getElementById(id); return !e || !e.isConnected || getComputedStyle(e).display === "none"; };
+let ticks = 0;
+const poll = setInterval(() => {
+  set("t-css", hidden("e-css"), "HIDDEN");
+  set("t-clist", hidden("e-clist"), "HIDDEN");
+  set("t-proc", hidden("e-proc"), "REMOVED");
+  set("t-js", window.sieveAdsEnabled === false, "NEUTRALISED", "ACTIVE");
+  if (++ticks > 20) clearInterval(poll);
+}, 250);
+</script>
+</body></html>

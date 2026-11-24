@@ -46,9 +46,13 @@ struct UserRulesView: View {
                 ToolbarItem(placement: .primaryAction) {
                     Button("Save") {
                         editing = false
-                        model.settings.userRules = draft
-                        model.save()
-                        Task { await model.updateFilters(download: false) }
+                        // Only convert what was actually saved; otherwise keep it as a draft.
+                        let rules = draft
+                        if model.persist({ $0.userRules = rules }) {
+                            Task { await model.updateFilters(download: false) }
+                        } else {
+                            editing = true
+                        }
                     }
                     .disabled(draft == model.settings.userRules || model.isUpdating)
                 }

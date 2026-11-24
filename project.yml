@@ -176,6 +176,18 @@ targets:
     settings:
       PRODUCT_BUNDLE_IDENTIFIER: $(SIEVE_BUNDLE_ID).tunnel
 
+  SieveUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: UITests
+        excludes: ["Site/**", "README.md"]
+    dependencies:
+      - target: Sieve
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: $(SIEVE_BUNDLE_ID).uitests
+      GENERATE_INFOPLIST_FILE: YES
+
 schemes:
   Sieve:
     build:
@@ -185,3 +197,13 @@ schemes:
       config: Debug
     archive:
       config: Release
+  # End-to-end flows. They need the local test page, an erased simulator and a fixed
+  # order, so run them through scripts/record-flows.sh rather than Product > Test.
+  SieveFlows:
+    build:
+      targets:
+        Sieve: all
+        SieveUITests: [test]
+    test:
+      targets:
+        - SieveUITests

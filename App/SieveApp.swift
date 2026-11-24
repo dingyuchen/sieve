@@ -13,14 +13,11 @@ struct SieveApp: App {
         WindowGroup {
             ContentView()
                 .environmentObject(model)
-                .task {
-                    await model.refreshStatus()
-                    if model.needsInitialUpdate { await model.updateFilters(download: true) }
-                }
+                .task { await model.recover() }
         }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
-            case .active: Task { await model.refreshStatus() }
+            case .active: Task { await model.recover() }
             case .background: Self.scheduleRefresh()
             default: break
             }

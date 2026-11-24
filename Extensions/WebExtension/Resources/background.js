@@ -1,21 +1,55 @@
 // Relays messages between content scripts / popup and the native handler
 // (SafariWebExtensionHandler.swift), which reads rules from the App Group.
 
-const CACHE_TTL_MS = 60 * 1000;
-const cache = new Map(); // host -> { time, rules }
+// Short: the app can change rules or the allowlist at any time, and the native side has
+// no way to push invalidations. This only needs to cover one page load and its frames.
+// Each native call is cheap (the native side keeps the parsed rule index in memory).
+const CACHE_TTL_MS = 5 * 1000;
+const CACHE_MAX_HOSTS = 200;
+const replies = new Map(); // host -> { time, rules } (finished, capped at CACHE_MAX_HOSTS)
+const pending = new Map(); // host -> Promise (in flight; always shared, never evicted)
+let epoch = 0; // bumped when rules may have changed, so replies to older requests aren't kept
 
 function native(message) {
   // Safari ignores the application id and routes to the containing app's extension handler.
   return browser.runtime.sendNativeMessage("application.id", message);
 }
 
-async function getRules(host) {
-  const hit = cache.get(host);
-  if (hit && Date.now() - hit.time < CACHE_TTL_MS) return hit.rules;
-  const rules = (await native({ action: "getRules", host })) || {};
-  cache.set(host, { time: Date.now(), rules });
-  if (cache.size > 200) cache.delete(cache.keys().next().value);
-  return rules;
+function invalidate() {
+  epoch++;
+  replies.clear();
+  pending.clear();
+}
+
+// Frames of one page that start together share a single native round trip; a reply is
+// fresh for CACHE_TTL_MS from when it arrived.
+function getRules(host) {
+  const hit = replies.get(host);
+  if (hit && Date.now() - hit.time < CACHE_TTL_MS) {
+    // Most recently used goes last, so eviction drops the least recently used host; the
+    // reply keeps its original time (the TTL still counts from when it arrived).
+    replies.delete(host);
+    replies.set(host, hit);
+    return Promise.resolve(hit.rules);
+  }
+  const inFlight = pending.get(host);
+  if (inFlight) return inFlight;
+  const requestEpoch = epoch;
+  const request = native({ action: "getRules", host })
+    .then((rules) => {
+      rules = rules || {};
+      if (requestEpoch === epoch) {
+        replies.delete(host); // re-insert as most recently used
+        replies.set(host, { time: Date.now(), rules });
+        if (replies.size > CACHE_MAX_HOSTS) replies.delete(replies.keys().next().value);
+      }
+      return rules;
+    })
+    .finally(() => {
+      if (pending.get(host) === request) pending.delete(host); // failures aren't cached
+    });
+  pending.set(host, request);
+  return request;
 }
 
 browser.runtime.onMessage.addListener((message) => {
@@ -25,8 +59,11 @@ browser.runtime.onMessage.addListener((message) => {
     case "getSiteStatus":
       return native({ action: "getSiteStatus", host: message.host });
     case "toggleSite":
-      cache.clear();
-      return native({ action: "toggleSite", host: message.host });
+      // Clear again once the toggle is saved: a frame may have fetched (and cached) the
+      // old rules in between, and the popup reloads the tab right after this returns.
+      invalidate();
+      return native({ action: "toggleSite", host: message.host, allowlisted: message.allowlisted })
+        .finally(invalidate);
     default:
       return undefined;
   }
