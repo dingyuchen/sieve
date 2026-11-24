@@ -296,3 +296,81 @@ test("a lazy frame reinserted with a new source is judged again only once in vie
   assert.deepEqual(collapsed(w), []);
   assert.equal(observed.has(frame), true);
 });
+
+function fakeIntersectionObserver(w) {
+  const io = { observed: new Set(), callback: null };
+  w.IntersectionObserver = class {
+    constructor(cb) { io.callback = cb; }
+    observe(el) { io.observed.add(el); }
+    unobserve(el) { io.observed.delete(el); }
+    disconnect() { io.observed.clear(); }
+  };
+  return io;
+}
+
+function blankFrame(w, id, src, attrs = {}) {
+  const f = w.document.createElement("iframe");
+  f.id = id;
+  for (const [k, v] of Object.entries(attrs)) f.setAttribute(k, v);
+  f.src = src;
+  Object.defineProperty(f, "contentWindow", { value: { location: { href: "about:blank" } } });
+  return f;
+}
+
+test("a frame verdict queued before activate is void once the page gives the frame a new source", async () => {
+  const w = await load(`<!doctype html><body><p>Text</p></body>`);
+  w.addEventListener("load", (e) => { if (e.isTrusted && e.target !== w.document) e.stopImmediatePropagation(); }, true);
+  const c = w.SieveCollapse.watch({ frameGraceMs: 10 });
+  const frame = blankFrame(w, "frame", "https://ads.example/frame.html");
+  w.document.body.appendChild(frame);
+  await tick(30);  // judged blocked and queued while the rules are pending
+  frame.setAttribute("loading", "lazy");
+  frame.src = "https://site.example/fallback.html";
+  await tick();
+  c.activate();
+  assert.deepEqual(collapsed(w), []);
+});
+
+test("a collapsed lazy frame given a new source is shown so it can come into view", async () => {
+  const w = await load(`<!doctype html><body><p>Text</p></body>`);
+  const io = fakeIntersectionObserver(w);
+  w.addEventListener("load", (e) => { if (e.isTrusted && e.target !== w.document) e.stopImmediatePropagation(); }, true);
+  w.SieveCollapse.watch({ frameGraceMs: 10 }).activate();
+  const frame = blankFrame(w, "frame", "https://ads.example/frame.html", { loading: "lazy" });
+  w.document.body.appendChild(frame);
+  await tick(30);
+  io.callback([{ target: frame, isIntersecting: true }]);
+  await tick(30);
+  assert.deepEqual(collapsed(w), ["frame"]);
+  frame.src = "https://site.example/fallback.html";
+  await tick();
+  assert.deepEqual(collapsed(w), []);
+  await tick(30);  // after the grace period it waits to come into view again
+  assert.deepEqual(collapsed(w), []);
+  assert.equal(io.observed.has(frame), true);
+});
+
+test("restoring keeps a display value the page set while the element was hidden", async () => {
+  const w = await load(PAGE);
+  w.SieveCollapse.watch().activate();
+  fail(w, "ad");
+  await tick();
+  const outer = w.document.getElementById("outer");
+  outer.style.display = "grid";
+  await tick();
+  w.document.getElementById("ad").dispatchEvent(new w.Event("load"));
+  assert.equal(outer.style.display, "grid");
+  assert.equal(w.document.getElementById("ad").style.display, "");
+});
+
+test("wrapper collapsing stops at custom elements and shadow hosts", async () => {
+  const w = await load(`<!doctype html><body><p>Text</p>
+    <div id="d1"><ad-card id="card"><img id="a" src="https://ads.example/a.png"></ad-card></div>
+    <div id="d2"><div id="host"><img id="b" src="https://ads.example/b.png"></div></div></body>`);
+  w.document.getElementById("host").attachShadow({ mode: "open" }).innerHTML = "<button>Close</button><slot></slot>";
+  w.SieveCollapse.watch().activate();
+  fail(w, "a");
+  fail(w, "b");
+  await tick();
+  assert.deepEqual(collapsed(w), ["a", "b"]);
+});

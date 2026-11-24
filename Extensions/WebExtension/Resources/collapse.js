@@ -63,6 +63,7 @@ const SieveCollapse = (() => {
     const frameGen = new WeakMap();   // frame → generation, bumped each time it is (re)tracked
     let state = "waiting";            // waiting → active | stopped
     let queue = new Map();            // blocked element → recheck, while waiting for activate()
+    let hiddenWrappers = 0;           // wrappers currently hidden (the observers run only while > 0)
     let pageLoaded = false;
     let lazyObserver = null;
     let wrapperObserver = null;
@@ -86,13 +87,17 @@ const SieveCollapse = (() => {
     function show(el) {
       if (!saved.has(el)) return;  // never hidden, or already shown
       const [value, priority] = saved.get(el);
-      if (value) el.style.setProperty("display", value, priority);
-      else el.style.removeProperty("display");
+      // Put back the page's value only if ours is still in place: the page may have set its
+      // own display since, and that one wins.
+      if (el.style.getPropertyValue("display") === "none" && el.style.getPropertyPriority("display") === "important") {
+        if (value) el.style.setProperty("display", value, priority);
+        else el.style.removeProperty("display");
+      }
       el.removeAttribute("data-sieve-collapsed");
       saved.delete(el);
       hiddenRefs.delete(refOf.get(el));
       refOf.delete(el);
-      wrapperChild.delete(el);
+      if (wrapperChild.delete(el) && --hiddenWrappers === 0) stopWatchingWrappers();
     }
 
     // Shows every wrapper hidden around `node`, including ones another blocked element hid.
@@ -111,6 +116,9 @@ const SieveCollapse = (() => {
       for (let i = 0; i < MAX_WRAPPERS; i++) {
         const parent = node.parentElement;
         if (!parent || parent === document.body || parent === document.documentElement) break;
+        // A web component can render its own content from a shadow root (closed ones can't be
+        // seen), so its light DOM says nothing about whether it is empty.
+        if (parent.shadowRoot || parent.tagName.includes("-")) break;
         if (!onlyHolds(parent, node)) break;
         chain.push(parent);
         node = parent;
@@ -137,7 +145,9 @@ const SieveCollapse = (() => {
     // A wrapper stays hidden only while it holds nothing visible besides the blocked element,
     // so watch for the page adding or revealing content in it.
     function watchWrapper(wrapper, child) {
+      if (wrapperChild.has(wrapper)) return;  // already hidden and watched for another element
       wrapperChild.set(wrapper, child);
+      hiddenWrappers++;
       wrapperObserver ||= new MutationObserver(onWrapperMutations);
       wrapperObserver.observe(wrapper, {
         childList: true, subtree: true, characterData: true,
@@ -168,10 +178,25 @@ const SieveCollapse = (() => {
     function onAncestorMutations(records) {
       const checked = new Set();
       const targets = new Set(records.map((record) => record.target));
-      for (const target of targets) {
-        target.querySelectorAll("[data-sieve-collapsed]").forEach((el) => recheckWrapper(el, checked));
+      // Only the wrappers hidden right now, rather than a query over the whole subtree.
+      for (const ref of Array.from(hiddenRefs)) {
+        const el = ref.deref();
+        if (!el || !wrapperChild.has(el)) continue;
+        for (const target of targets) {
+          if (target.contains(el)) { recheckWrapper(el, checked); break; }
+        }
       }
     }
+
+    // Observers can't drop single nodes, so drop them all once no wrapper is hidden.
+    function stopWatchingWrappers() {
+      if (wrapperObserver) wrapperObserver.disconnect();
+      if (ancestorObserver) ancestorObserver.disconnect();
+      wrapperObserver = null;
+      ancestorObserver = null;
+    }
+
+    const isLazy = (frame) => (frame.getAttribute("loading") || "").toLowerCase() === "lazy";
 
     function forgetFrame(frame) {
       pendingFrames.delete(frame);
@@ -179,7 +204,10 @@ const SieveCollapse = (() => {
       if (lazyObserver) lazyObserver.unobserve(frame);
     }
 
-    const frameStillBlocked = (frame) => () => pendingFrames.has(frame) && frameLooksBlocked(frame);
+    // Tied to the frame's generation: a verdict queued before activate() is void once the page
+    // gave the frame a new source.
+    const frameStillBlocked = (frame, gen) => () =>
+      pendingFrames.has(frame) && frameGen.get(frame) === gen && frameLooksBlocked(frame);
 
     // `gen` is the generation a timer was set for; a frame tracked again since then (new src,
     // or removed and reinserted) has its own timer, so the stale one does nothing.
@@ -187,7 +215,7 @@ const SieveCollapse = (() => {
       if (!pendingFrames.has(frame) || gen !== frameGen.get(frame)) return;
       if (!frame.isConnected) { forgetFrame(frame); return; }
       // A lazy frame below the fold has not been asked to load yet; judge it once it is in view.
-      if ((frame.getAttribute("loading") || "").toLowerCase() === "lazy" && !lazySeen.has(frame)) {
+      if (isLazy(frame) && !lazySeen.has(frame)) {
         if (typeof IntersectionObserver !== "function") return;
         lazyObserver ||= new IntersectionObserver((entries) => {
           for (const entry of entries) {
@@ -202,7 +230,7 @@ const SieveCollapse = (() => {
         lazyObserver.observe(frame);
         return;
       }
-      if (frameLooksBlocked(frame)) collapse(frame, frameStillBlocked(frame));
+      if (frameLooksBlocked(frame)) collapse(frame, frameStillBlocked(frame, gen));
     }
 
     function trackFrame(frame) {
@@ -210,6 +238,10 @@ const SieveCollapse = (() => {
       const gen = (frameGen.get(frame) || 0) + 1;
       frameGen.set(frame, gen);
       forgetFrame(frame);  // a new navigation: forget whether a lazy frame was in view
+      queue.delete(frame);
+      // A hidden lazy frame never comes into view, so it would never load: show it and judge
+      // the new source afresh. (Other frames load while hidden, and their load shows them.)
+      if (isLazy(frame)) restore(frame);
       pendingFrames.add(frame);
       // Before page load there is no need for a timer: window load waits for every frame
       // that is going to load, so whatever is still blank at that point was blocked.
@@ -297,8 +329,7 @@ const SieveCollapse = (() => {
         window.removeEventListener("load", onPageLoad);
         mutations.disconnect();
         if (lazyObserver) lazyObserver.disconnect();
-        if (wrapperObserver) wrapperObserver.disconnect();
-        if (ancestorObserver) ancestorObserver.disconnect();
+        stopWatchingWrappers();
         pendingFrames.clear();
         for (const ref of hiddenRefs) { const el = ref.deref(); if (el) show(el); }
         hiddenRefs.clear();
