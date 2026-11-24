@@ -91,29 +91,17 @@ An ad hoc build (Xcode calls it **Release Testing**) installs on registered devi
 
 ### Builds from GitHub Releases
 
-Each push to `main` builds `Sieve.ipa` and attaches it to a separate [GitHub prerelease](https://github.com/dingyuchen/sieve/releases). Download the IPA and follow [the installation steps](#4-install) on a device included in the provisioning profiles.
+Each push of a local build to the `release` branch publishes `Sieve.ipa` and its SHA-256 checksum to a separate [GitHub prerelease](https://github.com/dingyuchen/sieve/releases). Download the IPA and follow [the installation steps](#4-install) on a device included in the provisioning profiles.
 
-To enable signing in CI, set the repository's **Settings → Secrets and variables → Actions** values:
-
-| Type | Name | Value |
-|---|---|---|
-| Variable | `SIEVE_BUNDLE_ID` | The app's bundle ID |
-| Variable | `SIEVE_APP_GROUP` | The App Group shared by all eight targets |
-| Variable | `APPLE_TEAM_ID` | The Apple Developer Team ID |
-| Secret | `APPLE_DISTRIBUTION_P12_BASE64` | Base64 of the exported Apple Distribution certificate and private key (`.p12`) |
-| Secret | `APPLE_DISTRIBUTION_P12_PASSWORD` | The password used to export the `.p12` |
-| Secret | `APPLE_ADHOC_PROFILES_BASE64` | Base64 of a gzip-compressed tar with the eight `.mobileprovision` files at its root |
-
-Create an ad hoc profile for each bundle ID in [the target table](#2-set-your-identifiers). Select the same Apple Distribution certificate and registered devices for all eight profiles. When devices or signing assets change, regenerate the profiles and replace the secret.
-
-With only those eight files in `/path/to/profiles`, set the file-based secrets from macOS:
+To publish from your Mac, install XcodeGen, sign in to your Apple Developer team in Xcode, and [register the devices](#1-register-the-device) you want to support. Use the same [bundle ID and App Group](#2-set-your-identifiers) as your device build. From the repository, run:
 
 ```sh
-base64 -i /path/to/distribution.p12 | gh secret set APPLE_DISTRIBUTION_P12_BASE64
-COPYFILE_DISABLE=1 tar -czf - -C /path/to/profiles . | base64 | gh secret set APPLE_ADHOC_PROFILES_BASE64
+bash scripts/publish-adhoc.sh ABCDE12345 com.yourname.sieve
 ```
 
-If GitHub blocks tagging an older commit because its workflow files differ from the current default branch, set the optional `ADHOC_RELEASE_TOKEN` secret to a repository-scoped token with **Contents** and **Workflows** write access, then rerun the job. See [GitHub's release API permissions](https://docs.github.com/en/rest/releases/releases#create-a-release).
+The optional third argument sets the App Group when it differs from `group.<bundle-id>`. The script archives and signs the current `origin/main` commit in a temporary worktree and creates or advances `release` with the IPA, checksum, and source commit SHA. GitHub Actions verifies the checksum and tags the release commit. Apple signing credentials stay on your Mac.
+
+Keep `release` out of `main`. Each IPA contributes to the repository's Git history, and GitHub limits individual Git files to 100 MiB.
 
 ### Local builds
 
