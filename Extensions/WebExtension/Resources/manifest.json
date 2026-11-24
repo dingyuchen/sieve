@@ -21,6 +21,7 @@
       "js": [
         "scriptlets.js",
         "procedural.js",
+        "collapse.js",
         "content.js"
       ],
       "matches": [

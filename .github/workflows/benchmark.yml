@@ -1,0 +1,140 @@
+name: Benchmark
+
+# Times downloading and compiling the default filter lists on the PR's head and on its
+# base branch, then posts the comparison as a PR comment (and the job summary).
+# See Benchmarks/README.md.
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: benchmark-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Measured iterations per round for every stage but WebKit. Two rounds per side.
+  ITERATIONS: 4
+
+jobs:
+  lists:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Check out head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: head
+
+      - name: Check out base
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+
+      - name: Build benchmark (head)
+        run: swift build -c release --package-path head/Benchmarks
+
+      # The head's harness is used on both sides, so the base branch needn't have one.
+      # It only fails to build if the head changed SieveKit's API that the harness uses.
+      - name: Build benchmark (base)
+        id: base
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: |
+          rm -rf base/Benchmarks
+          rsync -a --exclude .build head/Benchmarks/ base/Benchmarks/
+          swift build -c release --package-path base/Benchmarks
+
+      - name: Download lists
+        run: |
+          head/Benchmarks/.build/release/sievebench download \
+            --root "$RUNNER_TEMP/lists" --out "$RUNNER_TEMP/download.json"
+
+      # Rounds alternate between base and head, and the second round runs them in the
+      # opposite order, so slow periods on the runner (or a faster second run) hit both sides.
+      # WebKit takes minutes per compile, so it runs once per side, in the first round; the
+      # report shows its change as a direction only.
+      - name: Compile lists
+        id: compile
+        env:
+          BASE_OK: ${{ steps.base.outcome == 'success' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/results"
+          base_ok=$BASE_OK
+          for round in 1 2; do
+            webkit=$([ "$round" = 1 ] && echo 1 || echo 0)
+            order=$([ "$round" = 1 ] && echo "base head" || echo "head base")
+            for side in $order; do
+              if [ "$side" = base ] && [ "$base_ok" != true ]; then continue; fi
+              echo "::group::$side, round $round"
+              if ! "$side/Benchmarks/.build/release/sievebench" compile \
+                --root "$RUNNER_TEMP/lists" \
+                --iterations "$ITERATIONS" --webkit-iterations "$webkit" \
+                --out "$RUNNER_TEMP/results/$side-$round.json"; then
+                [ "$side" = head ] && exit 1
+                # E.g. a list targets a shard the base branch doesn't have.
+                echo "::warning::The benchmark failed on the base branch, so only the PR is reported."
+                base_ok=false
+                rm -f "$RUNNER_TEMP"/results/base-*.json
+              fi
+              echo "::endgroup::"
+            done
+          done
+          echo "base_ok=$base_ok" >> "$GITHUB_OUTPUT"
+
+      - name: Write report
+        env:
+          BASE_OK: ${{ steps.compile.outputs.base_ok }}
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          args=(--head "$RUNNER_TEMP"/results/head-*.json --download "$RUNNER_TEMP/download.json")
+          args+=(--head-label "${PR_NUMBER:+#$PR_NUMBER }(${HEAD_SHA:0:7})")
+          if [ "$BASE_OK" = true ]; then
+            args+=(--base "$RUNNER_TEMP"/results/base-*.json --base-label "\`$BASE_REF\` (${BASE_SHA:0:7})")
+          elif [ "$EVENT" = pull_request ]; then
+            args+=(--note "The benchmark couldn't build or run against \`$BASE_REF\` (${BASE_SHA:0:7}), so only this PR was measured. See the job log.")
+          fi
+          {
+            echo '<!-- sieve-list-benchmark -->'
+            head/Benchmarks/.build/release/sievebench report "${args[@]}"
+            echo
+            echo "<sub>[Run ${GITHUB_RUN_ID}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) on \`${RUNNER_OS}\`/\`${RUNNER_ARCH}\`, $(sw_vers -productName) $(sw_vers -productVersion), $(xcrun swift --version 2>/dev/null | head -1)</sub>"
+          } > "$RUNNER_TEMP/report.md"
+          cat "$RUNNER_TEMP/report.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results
+        uses: actions/upload-artifact@v4
+        with:
+          name: list-benchmark
+          path: |
+            ${{ runner.temp }}/report.md
+            ${{ runner.temp }}/download.json
+            ${{ runner.temp }}/results/
+
+      # Pull requests from forks get a read-only token; their report is in the job summary.
+      - name: Comment on pull request
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          # No pipe: if listing fails, the step fails rather than posting a duplicate comment.
+          ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- sieve-list-benchmark -->"))) | .id')
+          existing=${ids%%$'\n'*}
+          if [ -n "$existing" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$existing" -F body=@"$RUNNER_TEMP/report.md" > /dev/null
+          else
+            gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -F body=@"$RUNNER_TEMP/report.md" > /dev/null
+          fi

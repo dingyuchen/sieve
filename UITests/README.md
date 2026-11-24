@@ -12,6 +12,7 @@ websites, and screen-record each flow.
 | `test04_Allowlist` | Validate and add a domain → page unprotected → swipe to remove → protected again |
 | `test05_SafariPopupToggle` | Sieve Advanced popup → turn off / back on for the site → the app's allowlist follows |
 | `test06_DNSAndUpdate` | Manual update → DNS protection (in the Simulator: checks the error path, since packet tunnels can't run there) |
+| `test07_DNSPermissionRetry` | Simulated VPN authorization denial → error above the off switch → successful retry turns on DNS protection and clears the error. Uses a launch argument in Debug simulator builds. |
 | `realworld` | [adblock-tester.com](https://adblock-tester.com) score with Sieve, with Sieve off for the site, and back on; BBC News, CNN and Wikipedia still render; baseline with Sieve uninstalled |
 
 The flows share one simulator and build on each other's state, so run them in order. They
@@ -27,7 +28,7 @@ scripts/record-flows.sh <simulator-udid> recordings test03_MyRules realworld
 
 The script builds, serves `Site/` on `http://localhost:8765`, reboots the simulator before
 each flow (erases it before `test01`), records with `simctl io recordVideo`, and writes
-`recordings/<flow>.mp4` plus a log. It exits non-zero if any flow fails.
+`recordings/<flow>.mp4` plus a log. It exits non-zero if any flow fails. Set `SIEVE_TEST_PORT` to use a different port.
 
 ## Simulator caveats
 

@@ -26,6 +26,19 @@ final class SieveFlowTests: XCTestCase {
         sieve.waitForUpdateToFinish(self)
         pause(1.5)
         XCTAssertTrue(app.staticTexts["0 of 5 enabled"].exists, "Blockers should start disabled")
+
+        // The Safari section links to Safari's extension settings.
+        let openExtensionSettings = app.buttons.matching(identifier: "Open Safari Extension Settings")
+        waitFor(openExtensionSettings.firstMatch).tap()
+        let settings = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
+        // The Simulator's Settings can't show the Safari Extensions page itself, so only check
+        // that Settings comes forward (via the fallback on the iOS 26.3 Simulator).
+        XCTAssertTrue(settings.wait(for: .runningForeground, timeout: 10), "Settings should open")
+        pause(2.5)
+        attachScreenshot("Safari extension settings opened from Sieve")
+        app.activate()
+        waitFor(app.navigationBars["Sieve"])
+        pause()
         app.swipeUp(); pause(0.8); app.swipeUp(); pause(2)
         XCTAssertGreaterThan(sieve.ruleCount("Ads") ?? 0, 1000, "Ads shard should have rules")
         XCTAssertGreaterThan(sieve.ruleCount("Privacy") ?? 0, 1000, "Privacy shard should have rules")
@@ -57,6 +70,9 @@ final class SieveFlowTests: XCTestCase {
         // Back in Sieve: every blocker reports enabled.
         app.activate()
         waitUntil(timeout: 10, "Protection should show 5 of 5 enabled") { app.staticTexts["5 of 5 enabled"].exists }
+        // Only Sieve Advanced's settings link remains once every blocker is on.
+        XCTAssertEqual(app.buttons.matching(identifier: "Open Safari Extension Settings").count, 1,
+                       "The blockers' settings link should hide once all are enabled")
         pause(1.5)
 
         if !protectedRightAway {
@@ -332,10 +348,10 @@ final class SieveFlowTests: XCTestCase {
         // The Simulator has no nehelper, so NetworkExtension cannot save a VPN configuration.
         // Check that Sieve fails cleanly: the switch turns back off and the error is shown.
         XCTAssertEqual(dns.value as? String, "0", "DNS switch should revert when the tunnel cannot be installed")
-        app.swipeUp(); pause(0.8); app.swipeUp(); pause(1)
-        waitFor(sieve.errorBanner, timeout: 5, "Expected a DNS protection error message")
-        print("DNS ERROR SHOWN: \(sieve.errorBanner.label)")
-        XCTAssertTrue(sieve.errorBanner.label.hasPrefix("DNS protection:"))
+        let dnsError = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'DNS protection:'")).firstMatch
+        waitFor(dnsError, timeout: 5, "Expected a DNS protection error message")
+        print("DNS ERROR SHOWN: \(dnsError.label)")
+        XCTAssertLessThan(dnsError.frame.midY, dns.frame.midY, "DNS error should appear above the switch")
         attachScreenshot("DNS protection error in Simulator")
         pause(3)
         #else
@@ -352,4 +368,40 @@ final class SieveFlowTests: XCTestCase {
         #endif
         pause(1.5)
     }
+
+    // MARK: 7. DNS permission retry
+
+    #if targetEnvironment(simulator)
+    func test07_DNSPermissionRetry() {
+        let app = sieve.app
+        app.launchArguments += ["--simulate-dns-permission-retry"]
+        app.launch()
+        waitFor(app.navigationBars["Sieve"])
+        pause()
+
+        let dns = app.switches.matching(NSPredicate(format: "label BEGINSWITH 'DNS protection'")).firstMatch
+        let error = app.staticTexts["DNS protection: VPN permission was not granted."]
+        app.swipeUp(); pause()
+        waitFor(dns)
+        XCTAssertEqual(dns.value as? String, "0")
+
+        sieve.flip(dns)
+        waitFor(error)
+        XCTAssertEqual(dns.value as? String, "0")
+        XCTAssertLessThan(error.frame.midY, dns.frame.midY, "DNS error should appear above the switch")
+        pause(3)
+
+        sieve.flip(dns)
+        waitUntil(timeout: 10, "A successful retry should turn DNS on and dismiss the error") {
+            dns.value as? String == "1" && !error.exists
+        }
+        waitFor(app.staticTexts["Active"])
+        pause(3)
+
+        sieve.flip(dns)
+        waitUntil(timeout: 10, "DNS protection should turn off after verification") {
+            dns.value as? String == "0"
+        }
+    }
+    #endif
 }

@@ -5,7 +5,7 @@ Sieve blocks ads and trackers on iOS the same way AdGuard for iOS does. It downl
 | Layer | iOS mechanism | Covers |
 |---|---|---|
 | **Content blockers** (×5) | Safari Content Blocker extensions (`WKContentRuleList` JSON) | Network + CSS blocking in Safari / `SFSafariViewController` |
-| **Sieve Advanced** | Safari Web Extension + native messaging | Scriptlets (e.g. YouTube), CSS injection, procedural cosmetics (`:has-text`, `:upward`, `:xpath`…) |
+| **Sieve Advanced** | Safari Web Extension + native messaging | Scriptlets (e.g. YouTube), CSS injection, procedural cosmetics (`:has-text`, `:upward`, `:xpath`…), collapsing the empty space left by blocked ads |
 | **DNS protection** | `NEPacketTunnelProvider` (DNS-only split tunnel) | Ad/tracker domains in **all apps** |
 
 ## Architecture
@@ -44,6 +44,11 @@ Sieve blocks ads and trackers on iOS the same way AdGuard for iOS does. It downl
 - **The allowlist is merged when a blocker loads.** Each content blocker extension appends the user's allowlist to its pre-converted shard when Safari asks for it. Turning a site on or off therefore only needs a Safari reload, never a re-conversion. The Web Extension's toolbar popup does exactly this.
 - **Rule budget.** Cosmetic selectors are grouped about 250 per rule. Selectors that are obviously malformed are dropped first, because WebKit discards a whole grouped rule if any one selector in it is invalid.
 - **DNS lookups fit within the extension memory limit.** Blocked domains are stored as sorted 64-bit FNV-1a hashes in a memory-mapped file: 1M domains take about 8 MB. A lookup checks the name and each parent domain (`a.b.ads.com` → `b.ads.com` → `ads.com`).
+- **Blocked elements are collapsed.** A content blocker or the DNS tunnel stops the request, but the `<img>` or `<iframe>` keeps its size. `collapse.js` hides these elements, plus up to three wrappers that hold nothing else, so a blocked ad leaves no gap. It relies on how WebKit marks a blocked load:
+  - A blocked image fires `error` and never gets a Resource Timing entry, while a 404 does, so ordinary broken images stay visible. Once a page fills its 250-entry timing buffer, a 404 gets no entry either, so images are left alone from then on. An image that fails at the network level (offline, DNS failure) is treated like a blocked one.
+  - A blocked frame never fires `load` and stays on a readable `about:blank`, while a frame that loaded cross-origin throws. Frames are judged at window load, or 3 s after they are added later; lazy frames are judged only once they are on screen. A frame that loads after being collapsed is shown again.
+  - Empty ad placeholders are collapsed too. Sites reserve room for an ad (a `min-height`, so the page doesn't jump), and when the ad's script is blocked nothing fills it. Only elements marked as ad slots count (an `ad`/`ads`/`advert…` id or class token, `div-gpt-ad…`, `data-ad-*`, or a `data-*` attribute set to `ads`), and only when they are still empty 3 s after page load. An "Advertisement" label counts as empty only inside reserved space (less than half the slot's height). Links, images, frames and media are never placeholders, and one still loading counts as content.
+  - Nothing is collapsed on allowlisted sites, or when the native rules can't be read. This needs Sieve Advanced to be turned on.
 - **Raw JavaScript rules are trusted only from the user.** `#%#` rules from downloaded lists are skipped. Scriptlets come from a fixed built-in library (`scriptlets.js`).
 
 ## Repository layout
@@ -58,7 +63,8 @@ App/                      SwiftUI app (Protection, Filters, My Rules, Allowlist)
 Extensions/ContentBlocker Shared handler for the 5 content blocker targets
 Extensions/WebExtension   Native handler + Resources/ (manifest, content/background/popup JS)
 Extensions/PacketTunnel   DNS filtering tunnel
-WebExtensionTests/        Node + jsdom tests for scriptlets.js and procedural.js
+WebExtensionTests/        Node + jsdom tests for scriptlets.js, procedural.js and collapse.js
+Benchmarks/               sievebench: times downloading and compiling the lists (run on every PR)
 project.yml               XcodeGen spec (the .xcodeproj is generated, not committed)
 ```
 
@@ -91,7 +97,7 @@ An ad hoc build (Xcode calls it **Release Testing**) installs on registered devi
 
 ### Builds from GitHub Releases
 
-Each push of a local build to the `release` branch publishes `Sieve.ipa` and its SHA-256 checksum to a separate [GitHub prerelease](https://github.com/dingyuchen/sieve/releases). Download the IPA and follow [the installation steps](#4-install) on a device included in the provisioning profiles.
+Each push of a local build to the `release` branch publishes `Sieve.ipa` and its SHA-256 checksum to a separate [GitHub release](https://github.com/dingyuchen/sieve/releases). Download the IPA and follow [the installation steps](#4-install) on a device included in the provisioning profiles.
 
 To publish from your Mac, install XcodeGen, sign in to your Apple Developer team in Xcode, and [register the devices](#1-register-the-device) you want to support. Commit the [signing settings](#2-set-your-identifiers) in `project.yml` to `main`. From the repository, run:
 
@@ -147,7 +153,7 @@ All eight targets must belong to the same App Group (`SIEVE_APP_GROUP`).
 
 The export folder contains `Sieve.ipa`.
 
-**From the command line:**
+**From the command line** (works in zsh, bash and fish; replace `ABCDE12345` with your Team ID):
 
 ```sh
 mkdir -p build
@@ -155,18 +161,11 @@ xcodebuild archive -project Sieve.xcodeproj -scheme Sieve -configuration Release
   -destination 'generic/platform=iOS' -archivePath build/Sieve.xcarchive \
   -allowProvisioningUpdates
 
-cat > build/ExportOptions.plist <<'EOF'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>method</key><string>release-testing</string>
-  <key>signingStyle</key><string>automatic</string>
-  <key>teamID</key><string>ABCDE12345</string>
-  <key>thinning</key><string>&lt;none&gt;</string>
-</dict>
-</plist>
-EOF
+plutil -create xml1 build/ExportOptions.plist
+plutil -insert method -string release-testing build/ExportOptions.plist
+plutil -insert signingStyle -string automatic build/ExportOptions.plist
+plutil -insert teamID -string ABCDE12345 build/ExportOptions.plist
+plutil -insert thinning -string '<none>' build/ExportOptions.plist
 
 xcodebuild -exportArchive -archivePath build/Sieve.xcarchive -exportPath build/adhoc \
   -exportOptionsPlist build/ExportOptions.plist -allowProvisioningUpdates
@@ -216,7 +215,13 @@ cd Packages/SieveKit
 swift run -c release sievectl convert --out /tmp/sieve general=easylist.txt privacy=easyprivacy.txt
 swift run -c release sievectl validate /tmp/sieve/general.json /tmp/sieve/privacy.json
 swift run -c release sievectl dns --out /tmp/dns.bin hosts.txt && swift run sievectl lookup /tmp/dns.bin ads.example.com
+
+# Time downloading and compiling the default lists (see Benchmarks/README.md)
+cd Benchmarks && swift build -c release
+.build/release/sievebench download --root /tmp/sieve-lists && .build/release/sievebench compile --root /tmp/sieve-lists
 ```
+
+The **Benchmark** workflow runs the same benchmark on every pull request, on both the PR and its base branch, and posts the comparison as a comment.
 
 During development these checks passed:
 
