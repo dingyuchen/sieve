@@ -541,3 +541,49 @@ test("a collapsed image recycled with a source that 404s while detached is shown
   await tick();
   assert.deepEqual(collapsed(w), []);
 });
+
+test("an intersection entry queued for a frame's earlier source is ignored", async () => {
+  const w = await load(`<!doctype html><body><p>Text</p></body>`);
+  const io = fakeIntersectionObserver(w);
+  w.addEventListener("load", (e) => { if (e.isTrusted && e.target !== w.document) e.stopImmediatePropagation(); }, true);
+  w.SieveCollapse.watch({ frameGraceMs: 10 }).activate();
+  const frame = blankFrame(w, "frame", "https://example.org/first", { loading: "lazy" });
+  w.document.body.appendChild(frame);
+  await tick(30);
+  assert.equal(io.observed.has(frame), true);
+  frame.src = "https://example.org/second";  // recycled for an off-screen item
+  await tick();
+  io.callback([{ target: frame, isIntersecting: true }]);  // queued while it showed the first
+  await tick(60);
+  assert.deepEqual(collapsed(w), []);
+  assert.equal(io.observed.has(frame), true);  // waits to come into view again
+});
+
+test("wrapper collapsing stops at controls such as an icon-only button", async () => {
+  const w = await load(`<!doctype html><body><p>Text</p>
+    <div id="d1"><button id="share"><img id="a" src="https://ads.example/share.png"></button></div>
+    <div id="d2"><span id="fav" role="button"><img id="b" src="https://ads.example/fav.png"></span></div>
+    <div id="d3"><a id="labelled" href="/x" aria-label="Profile"><img id="c" src="https://ads.example/c.png"></a></div>
+    <div id="d4"><a id="ad" href="https://ads.example/click"><img id="d" src="https://ads.example/d.png"></a></div></body>`);
+  w.SieveCollapse.watch().activate();
+  for (const id of ["a", "b", "c", "d"]) fail(w, id);
+  await tick();
+  assert.deepEqual(collapsed(w), ["a", "b", "c", "d4", "ad", "d"]);
+});
+
+test("a collapsed wrapper removed and put back is watched under its ancestors again", async () => {
+  const html = `<!doctype html><head><style>.fallback { display: none; } .show .fallback { display: block; }</style></head>
+    <body><p>Text</p><section id="sec"><p>Feed</p><div id="slot"><img id="a" src="https://ads.example/a.png"><span class="fallback">Unavailable</span></div></section></body>`;
+  const w = await load(html);
+  w.SieveCollapse.watch().activate();
+  fail(w, "a");
+  await tick();
+  const slot = w.document.getElementById("slot");
+  slot.remove();
+  await tick();
+  w.document.getElementById("sec").appendChild(slot);
+  await tick();
+  w.document.getElementById("sec").classList.add("show");
+  await tick();
+  assert.deepEqual(collapsed(w), ["a"]);
+});

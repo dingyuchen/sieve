@@ -46,6 +46,16 @@ const SieveCollapse = (() => {
     return getComputedStyle(el).display === "none";
   }
 
+  const CONTROL_TAGS = new Set(["BUTTON", "SUMMARY", "LABEL", "SELECT", "TEXTAREA", "INPUT", "DETAILS"]);
+  const CONTROL_ROLES = /^(button|checkbox|menuitem|option|radio|switch|tab|slider|combobox)$/i;
+
+  // Native controls, interactive roles and labelled elements. A plain link is not one: a link
+  // around a blocked image is the classic ad markup.
+  function isControl(el) {
+    return CONTROL_TAGS.has(el.tagName) || CONTROL_ROLES.test(el.getAttribute("role") || "")
+      || el.hasAttribute("aria-label") || el.hasAttribute("aria-labelledby");
+  }
+
   // True when `parent` shows nothing besides `child`: no text, no other visible element, no
   // background image and no ::before / ::after content (an icon on a link, say).
   function onlyHolds(parent, child) {
@@ -74,9 +84,9 @@ const SieveCollapse = (() => {
     const lazySeen = new WeakSet();   // lazy frames that came into view since they were tracked
     const collapsedSource = new WeakMap(); // collapsed image → the source that was blocked
     const frameGen = new WeakMap();   // frame → generation, bumped each time it is (re)tracked
+    const observedGen = new WeakMap(); // lazy frame → the generation it is being observed for
     let state = "waiting";            // waiting → active | stopped
     let queue = new Map();            // blocked element → recheck, while waiting for activate()
-    let hiddenWrappers = 0;           // wrappers currently hidden (the observers run only while > 0)
     let pageLoaded = false;
     let lazyObserver = null;
     let wrapperObserver = null;
@@ -147,10 +157,7 @@ const SieveCollapse = (() => {
       saved.delete(el);
       hiddenRefs.delete(refOf.get(el));
       refOf.delete(el);
-      if (wrapperChild.delete(el)) {
-        if (--hiddenWrappers === 0) stopWatchingWrappers();
-        else scheduleRewatch();
-      }
+      if (wrapperChild.delete(el)) scheduleRewatch();
     }
 
     // Shows every wrapper hidden around `node`, including ones another blocked element hid.
@@ -172,6 +179,8 @@ const SieveCollapse = (() => {
         // A web component can render its own content from a shadow root (closed ones can't be
         // seen), so its light DOM says nothing about whether it is empty.
         if (parent.shadowRoot || parent.tagName.includes("-")) break;
+        // A control (an icon-only button, say) still does something with nothing to show.
+        if (isControl(parent)) break;
         if (!onlyHolds(parent, node)) break;
         chain.push(parent);
         node = parent;
@@ -207,7 +216,6 @@ const SieveCollapse = (() => {
     function watchWrapper(wrapper, child) {
       if (wrapperChild.has(wrapper)) return;  // already hidden and watched for another element
       wrapperChild.set(wrapper, child);
-      hiddenWrappers++;
       observeWrapper(wrapper);
     }
 
@@ -225,22 +233,22 @@ const SieveCollapse = (() => {
       }
     }
 
-    // Observers can't drop single nodes, so once a wrapper is shown again, rebuild the
-    // registrations from the wrappers still hidden (records already queued are handled first).
+    // Observers can't drop single nodes, so whenever a hidden wrapper is shown again, removed,
+    // moved or put back, rebuild the registrations from the hidden wrappers now in the document
+    // (records already queued are handled first). With none left, nothing stays registered.
     let rewatchScheduled = false;
     function scheduleRewatch() {
-      if (rewatchScheduled || typeof WeakRef !== "function") return;
+      if (rewatchScheduled || state === "stopped" || typeof WeakRef !== "function") return;
       rewatchScheduled = true;
       queueMicrotask(() => {
         rewatchScheduled = false;
-        if (!wrapperObserver || !ancestorObserver) return;  // none hidden, or stopped
-        const insideRecords = wrapperObserver.takeRecords();
-        const ancestorRecords = ancestorObserver.takeRecords();
-        wrapperObserver.disconnect();
-        ancestorObserver.disconnect();
+        if (state === "stopped") return;
+        const insideRecords = wrapperObserver ? wrapperObserver.takeRecords() : [];
+        const ancestorRecords = ancestorObserver ? ancestorObserver.takeRecords() : [];
+        stopWatchingWrappers();
         for (const ref of hiddenRefs) {
           const el = ref.deref();
-          if (el && wrapperChild.has(el)) observeWrapper(el);
+          if (el && el.isConnected && wrapperChild.has(el)) observeWrapper(el);
         }
         if (insideRecords.length) onWrapperMutations(insideRecords);
         if (ancestorRecords.length) onAncestorMutations(ancestorRecords);
@@ -307,12 +315,15 @@ const SieveCollapse = (() => {
           for (const entry of entries) {
             if (!entry.isIntersecting) continue;
             const frame = entry.target;
-            const seenGen = frameGen.get(frame);
+            const seenGen = observedGen.get(frame);
+            // An entry queued for an earlier source says nothing about the current one.
+            if (seenGen !== frameGen.get(frame) || !pendingFrames.has(frame)) continue;
             lazyObserver.unobserve(frame);
             lazySeen.add(frame);
             setTimeout(() => checkFrame(frame, seenGen), graceMs);
           }
         });
+        observedGen.set(frame, gen);
         lazyObserver.observe(frame);
         return;
       }
@@ -373,6 +384,15 @@ const SieveCollapse = (() => {
         if (record.target.tagName === "PICTURE") record.target.querySelectorAll("img").forEach(sourceChanged);
         record.addedNodes.forEach(onAdded);
         if (record.removedNodes.length) removed = true;
+        // A hidden wrapper left the document: stop watching it and its old ancestors.
+        if (wrapperObserver) {
+          for (const node of record.removedNodes) {
+            if (node.nodeType === 1 && (node.hasAttribute("data-sieve-collapsed") || node.querySelector("[data-sieve-collapsed]"))) {
+              scheduleRewatch();
+              break;
+            }
+          }
+        }
       }
       if (removed) for (const frame of pendingFrames) if (!frame.isConnected) forgetFrame(frame);
     }
