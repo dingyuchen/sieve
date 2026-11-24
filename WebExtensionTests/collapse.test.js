@@ -451,3 +451,28 @@ test("a sandboxed frame whose blank document can't be read collapses only if it 
   await tick(40);
   assert.deepEqual(collapsed(w), ["blocked"]);
 });
+
+test("a collapsed lazy image recycled with a new source while detached is shown again", async () => {
+  const w = await load(`<!doctype html><body><p>Text</p><ul id="list"><li id="row"><img id="a" loading="lazy" src="https://ads.example/a.png"></li></ul></body>`);
+  w.SieveCollapse.watch().activate();
+  fail(w, "a");
+  await tick();
+  assert.deepEqual(collapsed(w), ["list", "row", "a"]);
+  const row = w.document.getElementById("row");
+  const img = w.document.getElementById("a");
+  row.remove();
+  await tick();  // the removal is observed first
+  img.src = "https://site.example/photo.png";
+  w.document.getElementById("list").appendChild(row);
+  await tick();
+  assert.deepEqual(collapsed(w), []);
+});
+
+test("a wrapper with a background image is kept", async () => {
+  const w = await load(`<!doctype html><body><p>Text</p>
+    <div id="outer"><a id="link" style="background-image: url(https://site.example/placeholder.png)"><img id="a" src="https://ads.example/a.png"></a></div></body>`);
+  w.SieveCollapse.watch().activate();
+  fail(w, "a");
+  await tick();
+  assert.deepEqual(collapsed(w), ["a"]);
+});

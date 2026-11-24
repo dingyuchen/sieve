@@ -44,9 +44,11 @@ const SieveCollapse = (() => {
     return getComputedStyle(el).display === "none";
   }
 
-  // True when `parent` shows nothing besides `child`: no text, no other visible element and
-  // no ::before / ::after content (an icon on a link, say).
+  // True when `parent` shows nothing besides `child`: no text, no other visible element, no
+  // background image and no ::before / ::after content (an icon on a link, say).
   function onlyHolds(parent, child) {
+    const background = getComputedStyle(parent).backgroundImage;
+    if (background && background !== "none") return false;  // a CSS placeholder
     for (const pseudo of ["::before", "::after"]) {
       const content = getComputedStyle(parent, pseudo).content;
       if (content && content !== "none" && content !== "normal") return false;
@@ -68,6 +70,7 @@ const SieveCollapse = (() => {
     const collapsed = new WeakMap();  // blocked element → elements hidden because of it
     const pendingFrames = new Set();  // frames with a web URL that have not fired load
     const lazySeen = new WeakSet();   // lazy frames that came into view since they were tracked
+    const collapsedSource = new WeakMap(); // collapsed image → the source that was blocked
     const frameGen = new WeakMap();   // frame → generation, bumped each time it is (re)tracked
     let state = "waiting";            // waiting → active | stopped
     let queue = new Map();            // blocked element → recheck, while waiting for activate()
@@ -171,7 +174,10 @@ const SieveCollapse = (() => {
       chain.forEach(hide);
       for (let i = 1; i < chain.length; i++) watchWrapper(chain[i], chain[i - 1]);
       // A detached image can load a new source; the document never sees that load.
-      if (el instanceof HTMLImageElement) el.addEventListener("load", onElementLoad);
+      if (el instanceof HTMLImageElement) {
+        el.addEventListener("load", onElementLoad);
+        collapsedSource.set(el, sourceOf(el));
+      }
       collapsed.set(el, chain);
     }
 
@@ -297,10 +303,15 @@ const SieveCollapse = (() => {
       if (pageLoaded) setTimeout(() => checkFrame(frame, gen), graceMs);
     }
 
-    function trackFramesIn(node) {
+    function onAdded(node) {
       if (node.nodeType !== 1) return;
       if (node.tagName === "IFRAME") trackFrame(node);
-      else if (node.firstElementChild) node.querySelectorAll("iframe").forEach(trackFrame);
+      else if (node.tagName === "IMG") sourceChanged(node);
+      else if (node.firstElementChild) {
+        node.querySelectorAll("iframe").forEach(trackFrame);
+        // A recycled image may have been given a new source while the page had it detached.
+        node.querySelectorAll("img[data-sieve-collapsed]").forEach(sourceChanged);
+      }
     }
 
     function onMutations(records) {
@@ -315,7 +326,7 @@ const SieveCollapse = (() => {
           }
           continue;
         }
-        record.addedNodes.forEach(trackFramesIn);
+        record.addedNodes.forEach(onAdded);
         if (record.removedNodes.length) removed = true;
       }
       if (removed) for (const frame of pendingFrames) if (!frame.isConnected) forgetFrame(frame);
@@ -324,7 +335,16 @@ const SieveCollapse = (() => {
     // A hidden lazy image is never in view, so it would never fetch a new source: show it, and
     // judge the new source when it loads or fails. (Other images load while hidden.)
     function sourceChanged(img) {
-      if (collapsed.has(img) && isLazy(img)) restore(img);
+      if (collapsed.has(img) && isLazy(img) && sourceOf(img) !== collapsedSource.get(img)) restore(img);
+    }
+
+    // Everything that picks an image's source: src, srcset and any <picture> <source>.
+    function sourceOf(img) {
+      const parts = [img.getAttribute("src"), img.getAttribute("srcset")];
+      if (img.parentElement && img.parentElement.tagName === "PICTURE") {
+        for (const source of img.parentElement.querySelectorAll("source")) parts.push(source.getAttribute("srcset"));
+      }
+      return parts.join("\n");
     }
 
     function onError(event) {
