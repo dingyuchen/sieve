@@ -694,3 +694,12 @@ test("switching a loaded sandboxed frame to eager loading leaves it alone", asyn
   await tick(40);
   assert.deepEqual(collapsed(w), []);
 });
+
+test("a control whose role lists fallbacks is kept", async () => {
+  const w = await load(`<!doctype html><body><p>Text</p>
+    <div id="d"><span id="toggle" role="switch checkbox"><img id="a" src="https://ads.example/a.png"></span></div></body>`);
+  w.SieveCollapse.watch().activate();
+  fail(w, "a");
+  await tick();
+  assert.deepEqual(collapsed(w), ["a"]);
+});

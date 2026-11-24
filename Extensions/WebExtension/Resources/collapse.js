@@ -7,6 +7,8 @@
 //   - A blocked frame never navigates. It keeps its initial about:blank document, which the
 //     parent can read, and never fires `load`. A frame that loaded cross-origin throws instead.
 // Runs in the content-script world (the DOM is shared with the page).
+// Known limitation: elements inside shadow roots are not watched (their error events and
+// mutations don't reach the document), so a blocked ad there keeps its box as before.
 
 // eslint-disable-next-line no-unused-vars
 const SieveCollapse = (() => {
@@ -58,7 +60,9 @@ const SieveCollapse = (() => {
   // Native controls, interactive roles, focusable and labelled elements. A plain link is not
   // one: a link around a blocked image is the classic ad markup.
   function isControl(el) {
-    return CONTROL_TAGS.has(el.tagName) || CONTROL_ROLES.test(el.getAttribute("role") || "")
+    // role can list fallbacks ("switch checkbox"), so any of its tokens counts.
+    const roles = (el.getAttribute("role") || "").split(/\s+/);
+    return CONTROL_TAGS.has(el.tagName) || roles.some((role) => CONTROL_ROLES.test(role))
       || el.hasAttribute("tabindex") || el.hasAttribute("aria-label") || el.hasAttribute("aria-labelledby");
   }
 
