@@ -6,6 +6,17 @@
   const host = location.hostname;
   if (!host || !/^https?:$/.test(location.protocol)) return;
 
+  // The popup asks the page to refresh itself after a protection change; checking the host
+  // here, in the page, means a tab that navigated elsewhere meanwhile isn't refreshed.
+  if (window === window.top) {
+    browser.runtime.onMessage.addListener((message) => {
+      if (!message || message.action !== "reloadIfHost") return undefined;
+      if (location.hostname !== message.host) return Promise.resolve(false);
+      location.reload();
+      return Promise.resolve(true);
+    });
+  }
+
   browser.runtime
     .sendMessage({ action: "getRules", host })
     .then(apply)

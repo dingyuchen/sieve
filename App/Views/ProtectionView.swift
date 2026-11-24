@@ -130,10 +130,12 @@ private struct DNSSection: View {
                 }
             }
             if model.settings.dnsEnabled {
-                Picker("Upstream resolver", selection: $model.settings.dnsUpstream) {
+                Picker("Upstream resolver", selection: Binding(
+                    get: { model.settings.dnsUpstream },
+                    set: { model.setDNSUpstream($0) }  // saved, or left as it was
+                )) {
                     ForEach(DNSUpstream.allCases) { Text($0.displayName).tag($0) }
                 }
-                .onChange(of: model.settings.dnsUpstream) { _, _ in model.save() }
                 LabeledContent("Queries", value: model.dnsStats.queries.formatted())
                 LabeledContent("Blocked", value: model.dnsStats.blocked.formatted())
                 Button("Reset statistics", role: .destructive) { model.resetDNSStats() }

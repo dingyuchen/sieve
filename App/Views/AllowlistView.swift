@@ -38,7 +38,7 @@ struct AllowlistView: View {
 
     private func add() {
         guard Domain.isValidHostname(normalized) else { return }
-        model.addToAllowlist(normalized)
-        newDomain = ""
+        // Keep what was typed if it couldn't be saved (the error is shown).
+        if model.addToAllowlist(normalized) { newDomain = "" }
     }
 }

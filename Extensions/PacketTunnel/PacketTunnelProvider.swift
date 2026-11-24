@@ -17,7 +17,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     static let dnsAddress = "198.18.0.2"
 
     private let queue = DispatchQueue(label: "sieve.tunnel")
+    /// Slow one-off work (a legacy dns.bin rebuild) runs here, not on the queue answering DNS.
+    private let maintenance = DispatchQueue(label: "sieve.tunnel.maintenance", qos: .utility)
     private var blocklist = DNSBlocklist.empty
+    /// Which dns.bin file is loaded (file number + modification date), so a replacement whose
+    /// change notification was missed (e.g. the app was killed first) is still picked up.
+    private var loadedBlocklistIdentity: String?
     private var allowlist = Set<String>()
     private var upstream = DNSUpstream.cloudflare.url
     private var session: URLSession!
@@ -33,14 +38,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         configuration.waitsForConnectivity = false
         session = URLSession(configuration: configuration)
 
-        queue.sync {
-            reloadBlocklist()
-            reloadSettings()
-        }
+        // Subscribe first, then read: a change made in between is either in the read or
+        // triggers a reload (exemptions live only in settings, so none may be missed).
         observations = [
             DarwinNotification.dnsBlocklistChanged.observe { [weak self] in self?.queue.async { self?.reloadBlocklist() } },
             DarwinNotification.settingsChanged.observe { [weak self] in self?.queue.async { self?.reloadSettings() } },
         ]
+        queue.sync {
+            reloadSettings()            // migrates a legacy dns.bin if settings are readable
+            reloadBlocklistIfReplaced() // loads it in any case
+        }
 
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
         let ipv4 = NEIPv4Settings(addresses: [Self.tunnelAddress], subnetMasks: ["255.255.255.255"])
@@ -65,20 +72,54 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     // MARK: Configuration
 
+    /// Loads dns.bin (cheap: memory-mapped). Never builds; see `reloadSettings`.
     private func reloadBlocklist() {
+        let identity = Self.fileIdentity(SharedPaths.current.dnsBlocklist)
         do {
             blocklist = try DNSBlocklist(contentsOf: SharedPaths.current.dnsBlocklist)
+            loadedBlocklistIdentity = identity  // only once loaded: a failed load is retried
             NSLog("Sieve DNS: loaded \(blocklist.blockedCount) blocked domains")
         } catch {
             NSLog("Sieve DNS: no blocklist (\(error)), forwarding everything")
             blocklist = .empty
+            loadedBlocklistIdentity = nil
         }
     }
 
     private func reloadSettings() {
-        let settings = SettingsStore().load()
+        // Exemptions live only in settings (not in dns.bin), so a failed read must not drop
+        // them: keep the last settings read successfully.
+        guard let settings = try? SettingsStore().loadStrict() else { return }
         allowlist = settings.allowlistSet
         upstream = settings.dnsUpstream.url
+        // A dns.bin from before v2 has the user's exemptions baked in, so a site removed from
+        // the allowlist (e.g. in the Safari popup, before Sieve was opened after updating)
+        // would stay exempt. Rebuild it from the cached lists, as the app would: one attempt
+        // per settings event, and only while it's owed (the format is in the file's header).
+        // While a conversion is pending the app publishes the new format itself, so don't build
+        // it twice here (on the queue that answers DNS); the app migrates if that conversion fails.
+        let updater = FilterUpdater()
+        if updater.dnsMigrationNeeded, !updater.conversionPending {
+            // Off the packet queue; publishing posts dnsBlocklistChanged, which reloads it.
+            maintenance.async {
+                try? FilterUpdater().migrateDNSBlocklistIfNeeded(settings: settings, deferToConversion: true)
+            }
+        }
+        // Settings changes come with every conversion's summary, so this also catches a
+        // replaced dns.bin whose own notification never came.
+        reloadBlocklistIfReplaced()
+    }
+
+    private func reloadBlocklistIfReplaced() {
+        let current = Self.fileIdentity(SharedPaths.current.dnsBlocklist)
+        if current == nil || current != loadedBlocklistIdentity { reloadBlocklist() }
+    }
+
+    private static func fileIdentity(_ url: URL) -> String? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let number = attributes[.systemFileNumber] as? NSNumber else { return nil }
+        let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return "\(number):\(modified)"
     }
 
     // MARK: Packet loop
