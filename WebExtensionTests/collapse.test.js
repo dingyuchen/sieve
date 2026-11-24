@@ -507,3 +507,19 @@ test("wrappers still hidden stay watched after another wrapper is shown again", 
   await tick();
   assert.deepEqual(collapsed(w), ["b"]);
 });
+
+test("a collapsed wrapper the page moves is watched under its new ancestors", async () => {
+  const html = `<!doctype html><head><style>.fallback { display: none; } .show .fallback { display: block; }</style></head>
+    <body><p>Text</p><section id="old"><p>Old</p><div id="slot"><img id="a" src="https://ads.example/a.png"><span class="fallback">Unavailable</span></div></section>
+    <section id="new"><p>New</p></section></body>`;
+  const w = await load(html);
+  w.SieveCollapse.watch().activate();
+  fail(w, "a");
+  await tick();
+  assert.deepEqual(collapsed(w), ["slot", "a"]);
+  w.document.getElementById("new").appendChild(w.document.getElementById("slot"));
+  await tick();
+  w.document.getElementById("new").classList.add("show");
+  await tick();
+  assert.deepEqual(collapsed(w), ["a"]);
+});

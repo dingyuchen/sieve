@@ -337,12 +337,20 @@ const SieveCollapse = (() => {
     function onAdded(node) {
       if (node.nodeType !== 1) return;
       if (node.tagName === "IFRAME") trackFrame(node);
-      else if (node.tagName === "IMG") sourceChanged(node);
-      else if (node.firstElementChild) {
-        node.querySelectorAll("iframe").forEach(trackFrame);
-        // A recycled image may have been given a new source while the page had it detached.
-        node.querySelectorAll("img[data-sieve-collapsed]").forEach(sourceChanged);
+      else if (node.firstElementChild) node.querySelectorAll("iframe").forEach(trackFrame);
+      if (hiddenRefs.size === 0) return;  // nothing hidden, so nothing can have moved
+      // Collapsed elements the page moved, or detached and put back.
+      const moved = Array.from(node.querySelectorAll("[data-sieve-collapsed]"));
+      if (node.hasAttribute("data-sieve-collapsed")) moved.push(node);
+      let movedWrapper = false;
+      const checked = new Set();
+      for (const el of moved) {
+        // A recycled image may have been given a new source while it was detached.
+        if (el.tagName === "IMG") sourceChanged(el);
+        if (wrapperChild.has(el)) { movedWrapper = true; recheckWrapper(el, checked); }
       }
+      // Its ancestors are watched where it used to be; watch its new ones instead.
+      if (movedWrapper) scheduleRewatch();
     }
 
     function onMutations(records) {
