@@ -5,7 +5,7 @@ Sieve blocks ads and trackers on iOS the same way AdGuard for iOS does. It downl
 | Layer | iOS mechanism | Covers |
 |---|---|---|
 | **Content blockers** (×5) | Safari Content Blocker extensions (`WKContentRuleList` JSON) | Network + CSS blocking in Safari / `SFSafariViewController` |
-| **Sieve Advanced** | Safari Web Extension + native messaging | Scriptlets (e.g. YouTube), CSS injection, procedural cosmetics (`:has-text`, `:upward`, `:xpath`…) |
+| **Sieve Advanced** | Safari Web Extension + native messaging | Scriptlets (e.g. YouTube), CSS injection, procedural cosmetics (`:has-text`, `:upward`, `:xpath`…), collapsing the empty space left by blocked ads |
 | **DNS protection** | `NEPacketTunnelProvider` (DNS-only split tunnel) | Ad/tracker domains in **all apps** |
 
 ## Architecture
@@ -44,6 +44,11 @@ Sieve blocks ads and trackers on iOS the same way AdGuard for iOS does. It downl
 - **The allowlist is merged when a blocker loads.** Each content blocker extension appends the user's allowlist to its pre-converted shard when Safari asks for it. Turning a site on or off therefore only needs a Safari reload, never a re-conversion. The Web Extension's toolbar popup does exactly this.
 - **Rule budget.** Cosmetic selectors are grouped about 250 per rule. Selectors that are obviously malformed are dropped first, because WebKit discards a whole grouped rule if any one selector in it is invalid.
 - **DNS lookups fit within the extension memory limit.** Blocked domains are stored as sorted 64-bit FNV-1a hashes in a memory-mapped file: 1M domains take about 8 MB. A lookup checks the name and each parent domain (`a.b.ads.com` → `b.ads.com` → `ads.com`).
+- **Blocked elements are collapsed.** A content blocker or the DNS tunnel stops the request, but the `<img>` or `<iframe>` keeps its size. `collapse.js` hides these elements, plus up to three wrappers that hold nothing else, so a blocked ad leaves no gap. It relies on how WebKit marks a blocked load:
+  - A blocked image fires `error` and never gets a Resource Timing entry, while a 404 does, so ordinary broken images stay visible. Once a page fills its 250-entry timing buffer, a 404 gets no entry either, so images are left alone from then on. An image that fails at the network level (offline, DNS failure) is treated like a blocked one.
+  - A blocked frame never fires `load` and stays on a readable `about:blank`, while a frame that loaded cross-origin throws. Frames are judged at window load, or 3 s after they are added later; lazy frames are judged only once they are on screen. A frame that loads after being collapsed is shown again.
+  - Empty ad placeholders are collapsed too. Sites reserve room for an ad (a `min-height`, so the page doesn't jump), and when the ad's script is blocked nothing fills it. Only elements marked as ad slots count (an `ad`/`ads`/`advert…` id or class token, `div-gpt-ad…`, `data-ad-*`, or a `data-*` attribute set to `ads`), and only when they are still empty 3 s after page load. An "Advertisement" label counts as empty only inside reserved space (less than half the slot's height). Links, images, frames and media are never placeholders, and one still loading counts as content.
+  - Nothing is collapsed on allowlisted sites, or when the native rules can't be read. This needs Sieve Advanced to be turned on.
 - **Raw JavaScript rules are trusted only from the user.** `#%#` rules from downloaded lists are skipped. Scriptlets come from a fixed built-in library (`scriptlets.js`).
 
 ## Repository layout
@@ -58,7 +63,7 @@ App/                      SwiftUI app (Protection, Filters, My Rules, Allowlist)
 Extensions/ContentBlocker Shared handler for the 5 content blocker targets
 Extensions/WebExtension   Native handler + Resources/ (manifest, content/background/popup JS)
 Extensions/PacketTunnel   DNS filtering tunnel
-WebExtensionTests/        Node + jsdom tests for scriptlets.js and procedural.js
+WebExtensionTests/        Node + jsdom tests for scriptlets.js, procedural.js and collapse.js
 project.yml               XcodeGen spec (the .xcodeproj is generated, not committed)
 ```
 
