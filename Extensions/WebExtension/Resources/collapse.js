@@ -48,13 +48,14 @@ const SieveCollapse = (() => {
 
   const CONTROL_TAGS = new Set(["BUTTON", "SUMMARY", "LABEL", "SELECT", "TEXTAREA", "INPUT", "DETAILS"]);
   const MEDIA_TAGS = new Set(["VIDEO", "AUDIO", "OBJECT", "CANVAS"]);
-  const CONTROL_ROLES = /^(button|checkbox|menuitem|option|radio|switch|tab|slider|combobox)$/i;
+  const CONTROL_ROLES = /^(button|checkbox|menuitem|menuitemcheckbox|menuitemradio|option|radio|switch|tab|slider|combobox|link|textbox|searchbox|treeitem|gridcell)$/i;
+  const EDITABLE = '[contenteditable]:not([contenteditable="false"])';
 
-  // Native controls, interactive roles and labelled elements. A plain link is not one: a link
-  // around a blocked image is the classic ad markup.
+  // Native controls, interactive roles, focusable and labelled elements. A plain link is not
+  // one: a link around a blocked image is the classic ad markup.
   function isControl(el) {
     return CONTROL_TAGS.has(el.tagName) || CONTROL_ROLES.test(el.getAttribute("role") || "")
-      || el.hasAttribute("aria-label") || el.hasAttribute("aria-labelledby");
+      || el.hasAttribute("tabindex") || el.hasAttribute("aria-label") || el.hasAttribute("aria-labelledby");
   }
 
   // True when `parent` shows nothing besides `child`: no text, no other visible element, no
@@ -172,6 +173,8 @@ const SieveCollapse = (() => {
     // `recheck` confirms the element is still blocked when it was found before activate().
     function collapse(el, recheck) {
       if (state === "stopped" || !el.isConnected || collapsed.has(el)) return;
+      // In an editor the user must still see a broken image to replace or delete it.
+      if (el.closest(EDITABLE)) return;
       if (state === "waiting") { queue.set(el, recheck); return; }
       const chain = [el];
       let node = el;

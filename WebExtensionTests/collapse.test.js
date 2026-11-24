@@ -629,3 +629,14 @@ test("an intersection entry older than the current observation is ignored", asyn
   assert.deepEqual(collapsed(w), []);
   assert.equal(io.observed.has(frame), true);
 });
+
+test("nothing is collapsed inside an editor, and focusable custom links are kept", async () => {
+  const w = await load(`<!doctype html><body><p>Text</p>
+    <div id="d1"><div id="editor" contenteditable="true"><img id="a" src="https://ads.example/a.png"></div></div>
+    <div id="d2"><span id="link" role="link" tabindex="0"><img id="b" src="https://ads.example/b.png"></span></div>
+    <div id="d3"><div id="tile" tabindex="0"><img id="c" src="https://ads.example/c.png"></div></div></body>`);
+  w.SieveCollapse.watch().activate();
+  for (const id of ["a", "b", "c"]) fail(w, id);
+  await tick();
+  assert.deepEqual(collapsed(w), ["b", "c"]);
+});
