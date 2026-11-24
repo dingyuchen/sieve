@@ -75,12 +75,6 @@ public final class AdvancedRuleIndex: @unchecked Sendable {
         }
     }
 
-    /// Whether `$elemhide`, `$generichide` or `$document` exceptions turn cosmetic filtering off
-    /// for this host (or a parent domain). Collapsing blocked elements is cosmetic too.
-    public func cosmeticDisabled(host rawHost: String) -> Bool {
-        Domain.suffixes(of: Domain.normalize(rawHost)).contains { cosmeticDisabled.contains(String($0)) }
-    }
-
     public func match(host rawHost: String, allowlist: Set<String> = []) -> AdvancedMatch {
         let host = Domain.normalize(rawHost)
         var result = AdvancedMatch()
