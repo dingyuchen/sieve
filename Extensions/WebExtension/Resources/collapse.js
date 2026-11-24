@@ -14,7 +14,7 @@ const SieveCollapse = (() => {
   const FRAME_GRACE_MS = 3000;
   // How many otherwise empty wrappers around a blocked element are collapsed with it.
   const MAX_WRAPPERS = 3;
-  const INVISIBLE_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "LINK", "META", "BR"]);
+  const INVISIBLE_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "LINK", "META", "BR", "SOURCE", "TRACK"]);
   const VISIBILITY_ATTRIBUTES = ["class", "style", "hidden"];
   // Image URLs remembered from Resource Timing, beyond what Safari's own buffer keeps.
   const MAX_REMEMBERED = 5000;
@@ -22,13 +22,20 @@ const SieveCollapse = (() => {
   const isWebURL = (url) => /^https?:/i.test(url || "");
 
 
+  // Resource Timing names leave out the fragment (`icons.svg#play` is fetched as `icons.svg`).
+  const withoutFragment = (url) => url.split("#")[0];
+
+  // Called only for frames that have not fired load since they were tracked.
   function frameLooksBlocked(frame) {
     if (!isWebURL(frame.src) || frame.hasAttribute("srcdoc")) return false;
     try {
       const win = frame.contentWindow;
       return !!win && win.location.href === "about:blank";
     } catch (e) {
-      return false;  // cross-origin, so it loaded something
+      // Cross-origin, so it loaded something; unless a sandbox without allow-same-origin
+      // makes even the blank document unreadable. Then not having fired load is the signal.
+      const sandbox = frame.getAttribute("sandbox");
+      return sandbox !== null && !/(^|\s)allow-same-origin(\s|$)/i.test(sandbox);
     }
   }
 
@@ -86,13 +93,15 @@ const SieveCollapse = (() => {
     function remember(entries) {
       for (const entry of entries) {
         if (entry.initiatorType !== "img") continue;
-        reached.delete(entry.name);
-        reached.add(entry.name);
+        const name = withoutFragment(entry.name);
+        reached.delete(name);
+        reached.add(name);
         if (reached.size > MAX_REMEMBERED) reached.delete(reached.values().next().value);
       }
     }
 
-    function reachedNetwork(url) {
+    function reachedNetwork(fullURL) {
+      const url = withoutFragment(fullURL);
       const perf = globalThis.performance;
       if (perf && typeof perf.getEntriesByName === "function" && perf.getEntriesByName(url).length) return true;
       if (!timingObserver) return false;
@@ -232,7 +241,7 @@ const SieveCollapse = (() => {
       ancestorObserver = null;
     }
 
-    const isLazy = (frame) => (frame.getAttribute("loading") || "").toLowerCase() === "lazy";
+    const isLazy = (el) => (el.getAttribute("loading") || "").toLowerCase() === "lazy";
 
     function forgetFrame(frame) {
       pendingFrames.delete(frame);
@@ -298,13 +307,24 @@ const SieveCollapse = (() => {
       let removed = false;
       for (const record of records) {
         if (record.type === "attributes") {
-          if (record.target.tagName === "IFRAME") trackFrame(record.target);
+          const target = record.target;
+          if (target.tagName === "IFRAME" && record.attributeName === "src") trackFrame(target);
+          else if (target.tagName === "IMG") sourceChanged(target);
+          else if (target.tagName === "SOURCE" && target.parentElement && target.parentElement.tagName === "PICTURE") {
+            target.parentElement.querySelectorAll("img").forEach(sourceChanged);
+          }
           continue;
         }
         record.addedNodes.forEach(trackFramesIn);
         if (record.removedNodes.length) removed = true;
       }
       if (removed) for (const frame of pendingFrames) if (!frame.isConnected) forgetFrame(frame);
+    }
+
+    // A hidden lazy image is never in view, so it would never fetch a new source: show it, and
+    // judge the new source when it loads or fails. (Other images load while hidden.)
+    function sourceChanged(img) {
+      if (collapsed.has(img) && isLazy(img)) restore(img);
     }
 
     function onError(event) {
@@ -336,7 +356,7 @@ const SieveCollapse = (() => {
     document.addEventListener("error", onError, true);
     document.addEventListener("load", onLoad, true);
     mutations = new MutationObserver(onMutations);
-    mutations.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ["src"] });
+    mutations.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ["src", "srcset"] });
     if (document.readyState === "complete") {
       pageLoaded = true;
       document.querySelectorAll("iframe").forEach(trackFrame);

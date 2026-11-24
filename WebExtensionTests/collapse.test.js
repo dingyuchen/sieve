@@ -405,3 +405,49 @@ test("a wrapper with ::before or ::after content is kept", async () => {
   await tick();
   assert.deepEqual(collapsed(w), ["ad"]);
 });
+
+test("a 404 whose URL has a fragment is recognised by its timing entry", async () => {
+  const w = await load(`<!doctype html><body><p>Text</p><div id="wrap"><img id="icon" src="https://site.example/missing.svg#play" alt="Play"></div></body>`,
+    { timed: ["https://site.example/missing.svg"] });
+  w.SieveCollapse.watch().activate();
+  fail(w, "icon");
+  await tick();
+  assert.deepEqual(collapsed(w), []);
+});
+
+test("a collapsed lazy image given a new source is shown so it can load", async () => {
+  const w = await load(`<!doctype html><body><p>Text</p>
+    <div id="w1"><img id="a" loading="lazy" src="https://ads.example/a.png"></div>
+    <div id="w2"><picture id="pic"><source id="s" srcset="https://ads.example/b.webp"><img id="b" loading="lazy" src="https://ads.example/b.png"></picture></div>
+    <div id="w3"><img id="c" src="https://ads.example/c.png"></div></body>`);
+  w.SieveCollapse.watch().activate();
+  for (const id of ["a", "b", "c"]) fail(w, id);
+  await tick();
+  assert.deepEqual(collapsed(w), ["w1", "a", "w2", "pic", "b", "w3", "c"]);
+  w.document.getElementById("a").src = "https://site.example/a.png";
+  w.document.getElementById("s").srcset = "https://site.example/b.webp";
+  w.document.getElementById("c").src = "https://site.example/c.png";  // not lazy: loads while hidden
+  await tick();
+  assert.deepEqual(collapsed(w), ["w3", "c"]);
+});
+
+test("a sandboxed frame whose blank document can't be read collapses only if it never loads", async () => {
+  const w = await load(`<!doctype html><body><p>Text</p></body>`);
+  w.addEventListener("load", (e) => { if (e.isTrusted && e.target !== w.document) e.stopImmediatePropagation(); }, true);
+  w.SieveCollapse.watch({ frameGraceMs: 10 }).activate();
+  const add = (id) => {
+    const f = w.document.createElement("iframe");
+    f.id = id;
+    f.setAttribute("sandbox", "allow-scripts");
+    f.src = `https://example.org/${id}`;
+    Object.defineProperty(f, "contentWindow", { get() { throw new w.DOMException("Blocked", "SecurityError"); } });
+    w.document.body.appendChild(f);
+    return f;
+  };
+  add("blocked");
+  const loaded = add("loaded");
+  await tick();
+  loaded.dispatchEvent(new w.Event("load"));
+  await tick(40);
+  assert.deepEqual(collapsed(w), ["blocked"]);
+});
