@@ -178,9 +178,10 @@ const SieveCollapse = (() => {
       }
       chain.forEach(hide);
       for (let i = 1; i < chain.length; i++) watchWrapper(chain[i], chain[i - 1]);
-      // A detached image can load a new source; the document never sees that load.
+      // A detached image can load or fail with a new source; the document never sees that.
       if (el instanceof HTMLImageElement) {
         el.addEventListener("load", onElementLoad);
+        el.addEventListener("error", onElementError);
         collapsedSource.set(el, sourceOf(el));
       }
       collapsed.set(el, chain);
@@ -192,11 +193,14 @@ const SieveCollapse = (() => {
       if (!chain) return;
       collapsed.delete(el);
       el.removeEventListener("load", onElementLoad);
+      el.removeEventListener("error", onElementError);
       chain.forEach(show);
       showWrappersAround(el);
     }
 
+    // A detached image's load and error never reach the document's listeners.
     const onElementLoad = (event) => restore(event.currentTarget);
+    const onElementError = (event) => { if (!event.currentTarget.isConnected) onError(event); };
 
     // A wrapper stays hidden only while it holds nothing visible besides the blocked element,
     // so watch for the page adding or revealing content in it.

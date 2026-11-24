@@ -523,3 +523,21 @@ test("a collapsed wrapper the page moves is watched under its new ancestors", as
   await tick();
   assert.deepEqual(collapsed(w), ["a"]);
 });
+
+test("a collapsed image recycled with a source that 404s while detached is shown again", async () => {
+  const w = await load(`<!doctype html><body><p>Text</p><ul id="list"><li><p>Caption</p><div id="card"><img id="a" src="https://ads.example/a.png"></div></li></ul></body>`,
+    { timed: ["https://site.example/gone.png"] });
+  w.SieveCollapse.watch().activate();
+  fail(w, "a");
+  await tick();
+  assert.deepEqual(collapsed(w), ["card", "a"]);
+  const card = w.document.getElementById("card");
+  const img = w.document.getElementById("a");
+  card.remove();
+  img.src = "https://site.example/gone.png";
+  img.dispatchEvent(new w.Event("error"));  // fires while detached: the document never sees it
+  await tick();
+  w.document.querySelector("li").appendChild(card);
+  await tick();
+  assert.deepEqual(collapsed(w), []);
+});
