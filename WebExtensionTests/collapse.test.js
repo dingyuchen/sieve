@@ -249,3 +249,12 @@ test("images are not collapsed once the timing buffer is full", async () => {
   await tick();
   assert.deepEqual(collapsed(w), []);
 });
+
+test("an ad-marked container holding a frame that can't be seen into is kept", async () => {
+  const w = await load(`<!doctype html><body><p>Text</p><div id="preview" class="ad-preview" style="min-height: 250px"><iframe id="f" sandbox srcdoc="<p>Creative</p>" style="height: 250px"></iframe></div></body>`);
+  withLayout(w);
+  Object.defineProperty(w.document.getElementById("f"), "contentDocument", { value: null });
+  w.SieveCollapse.watch({ frameGraceMs: 10 }).activate();
+  await tick(40);
+  assert.deepEqual(collapsed(w), []);
+});

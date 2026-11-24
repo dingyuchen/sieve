@@ -121,8 +121,9 @@ const SieveCollapse = (() => {
 
   function frameShows(frame) {
     try {
-      const body = frame.contentDocument && frame.contentDocument.body;
-      return !!body && (body.children.length > 0 || body.textContent.trim() !== "");
+      const doc = frame.contentDocument;
+      if (!doc) return true;  // sandboxed or cross-origin: it can't be seen into, not empty
+      return !!doc.body && (doc.body.children.length > 0 || doc.body.textContent.trim() !== "");
     } catch (e) {
       return true;  // cross-origin: it loaded something
     }
