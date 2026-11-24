@@ -640,3 +640,19 @@ test("nothing is collapsed inside an editor, and focusable custom links are kept
   await tick();
   assert.deepEqual(collapsed(w), ["b", "c"]);
 });
+
+test("wrapper collapsing stops at <dialog>, and nothing collapses in designMode", async () => {
+  const w = await load(`<!doctype html><body><p>Text</p>
+    <div id="d1"><dialog id="preview" open><img id="a" src="https://ads.example/a.png"></dialog></div></body>`);
+  w.SieveCollapse.watch().activate();
+  fail(w, "a");
+  await tick();
+  assert.deepEqual(collapsed(w), ["a"]);
+
+  const w2 = await load(`<!doctype html><body><p>Text</p><div id="d"><img id="b" src="https://ads.example/b.png"></div></body>`);
+  w2.document.designMode = "on";
+  w2.SieveCollapse.watch().activate();
+  fail(w2, "b");
+  await tick();
+  assert.deepEqual(collapsed(w2), []);
+});

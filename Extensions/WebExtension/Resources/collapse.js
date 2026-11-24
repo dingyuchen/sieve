@@ -47,7 +47,9 @@ const SieveCollapse = (() => {
   }
 
   const CONTROL_TAGS = new Set(["BUTTON", "SUMMARY", "LABEL", "SELECT", "TEXTAREA", "INPUT", "DETAILS"]);
-  const MEDIA_TAGS = new Set(["VIDEO", "AUDIO", "OBJECT", "CANVAS"]);
+  // Elements that show something of their own: media draws itself (a <video>'s fallback image
+  // is not what it shows), and a hidden modal <dialog> would leave the page inert.
+  const SELF_CONTAINED_TAGS = new Set(["VIDEO", "AUDIO", "OBJECT", "CANVAS", "DIALOG"]);
   const CONTROL_ROLES = /^(button|checkbox|menuitem|menuitemcheckbox|menuitemradio|option|radio|switch|tab|slider|combobox|link|textbox|searchbox|treeitem|gridcell)$/i;
   const EDITABLE = '[contenteditable]:not([contenteditable="false"])';
 
@@ -174,7 +176,7 @@ const SieveCollapse = (() => {
     function collapse(el, recheck) {
       if (state === "stopped" || !el.isConnected || collapsed.has(el)) return;
       // In an editor the user must still see a broken image to replace or delete it.
-      if (el.closest(EDITABLE)) return;
+      if (el.closest(EDITABLE) || el.ownerDocument.designMode === "on") return;
       if (state === "waiting") { queue.set(el, recheck); return; }
       const chain = [el];
       let node = el;
@@ -184,9 +186,8 @@ const SieveCollapse = (() => {
         // A web component can render its own content from a shadow root (closed ones can't be
         // seen), so its light DOM says nothing about whether it is empty.
         if (parent.shadowRoot || parent.tagName.includes("-")) break;
-        // A control (an icon-only button, say) still does something with nothing to show, and
-        // media draws itself: a <video>'s fallback image is not what it shows.
-        if (isControl(parent) || MEDIA_TAGS.has(parent.tagName)) break;
+        // A control (an icon-only button, say) still does something with nothing to show.
+        if (isControl(parent) || SELF_CONTAINED_TAGS.has(parent.tagName)) break;
         if (!onlyHolds(parent, node)) break;
         chain.push(parent);
         node = parent;

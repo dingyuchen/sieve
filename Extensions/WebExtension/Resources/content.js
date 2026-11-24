@@ -25,11 +25,12 @@
   const rules = getRules(host);
   rules.then(apply).catch(() => {});
 
-  // Collapse only when the native side confirmed that neither this frame's site nor the
-  // top-level site (the one the user allowlists) is allowlisted. An empty reply (an error, or
-  // settings that can't be read) or an unknown top-level site leaves the page as Safari drew it.
+  // Collapse only when the native side confirmed, for both this frame's site and the top-level
+  // site (the one the user allowlists), that it is not allowlisted and that no `$elemhide` or
+  // `$document` exception turns cosmetic filtering off. An empty reply (an error, or settings
+  // that can't be read) or an unknown top-level site leaves the page as Safari drew it.
   const topHost = topHostname();
-  const confirmed = (reply) => !!reply && reply.allowlisted === false;
+  const confirmed = (reply) => !!reply && reply.allowlisted === false && reply.cosmeticDisabled === false;
   Promise.all([rules, !topHost ? null : topHost === host ? rules : getRules(topHost)])
     .then(([own, top]) => (confirmed(own) && confirmed(top) ? collapser.activate() : collapser.stop()))
     .catch(() => collapser.stop());

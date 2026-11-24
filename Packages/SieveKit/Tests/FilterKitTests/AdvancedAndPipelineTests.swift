@@ -13,6 +13,13 @@ final class AdvancedRuleIndexTests: XCTestCase {
         return AdvancedRuleIndex(set)
     }
 
+    func testCosmeticDisabledCoversSubdomains() {
+        let idx = index([]) { $0.cosmeticDisabledHosts = ["news.com"] }
+        XCTAssertTrue(idx.cosmeticDisabled(host: "news.com"))
+        XCTAssertTrue(idx.cosmeticDisabled(host: "WWW.News.com."))
+        XCTAssertFalse(idx.cosmeticDisabled(host: "othernews.com"))
+    }
+
     func testDomainMatchingIncludesSubdomains() {
         let idx = index(["youtube.com##+js(set, ytInitialPlayerResponse.adPlacements, undefined)"])
         XCTAssertEqual(idx.match(host: "www.youtube.com").scriptlets,
