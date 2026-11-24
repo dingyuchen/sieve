@@ -12,7 +12,7 @@ set -uo pipefail
 UDID=${1:?usage: record-flows.sh <simulator-udid> [output-dir] [flow ...]}
 OUT=${2:-recordings}
 shift $(( $# >= 2 ? 2 : 1 ))
-ALL_FLOWS=(test01_Onboarding test02_Filters test03_MyRules test04_Allowlist test05_SafariPopupToggle test06_DNSAndUpdate realworld)
+ALL_FLOWS=(test01_Onboarding test02_Filters test03_MyRules test04_Allowlist test05_SafariPopupToggle test06_DNSAndUpdate test07_DNSPermissionRetry realworld)
 if (( $# )); then
   FLOWS=("$@")
 else
@@ -25,6 +25,7 @@ done
 
 ROOT=${0:A:h:h}
 DERIVED=${DERIVED_DATA:-$ROOT/build/DerivedData}
+TEST_PORT=${SIEVE_TEST_PORT:-8765}
 EXTRA=(${=XCODEBUILD_EXTRA:-})  # e.g. XCODEBUILD_EXTRA="ENABLE_DEBUG_DYLIB=NO"
 mkdir -p "$OUT"
 OUT=${OUT:A}
@@ -67,8 +68,12 @@ BUNDLE_ID=$([[ -n $APP_PATH ]] && /usr/libexec/PlistBuddy -c 'Print :CFBundleIde
 [[ -n $BUNDLE_ID ]] || { echo "Couldn't find the built app under test (or its bundle identifier)" >&2; exit 1; }
 
 # Local test page (see UITests/Site/index.html).
+if [[ $TEST_PORT != 8765 ]]; then
+  plutil -insert SieveUITests.EnvironmentVariables.SIEVE_TEST_SITE \
+    -string "http://localhost:$TEST_PORT" "$XCTESTRUN" || exit 1
+fi
 SERVER_LOG="$OUT/.server.log"
-python3 -I -u -m http.server 8765 --bind 127.0.0.1 --directory "$ROOT/UITests/Site" >"$SERVER_LOG" 2>&1 &
+python3 -I -u -m http.server "$TEST_PORT" --bind 127.0.0.1 --directory "$ROOT/UITests/Site" >"$SERVER_LOG" 2>&1 &
 SERVER=$!
 # One cleanup for every way out (including Ctrl-C or kill mid-flow): finalise a recording
 # in progress (SIGINT; xcrun forwards nothing, so signal simctl itself) and stop the server.
@@ -92,8 +97,8 @@ for _ in {1..40}; do
   sleep 0.25
 done
 if ! grep -q "Serving HTTP" "$SERVER_LOG" || ! kill -0 $SERVER 2>/dev/null \
-   || ! curl -fsS http://127.0.0.1:8765/custom-list.txt | cmp -s - "$ROOT/UITests/Site/custom-list.txt"; then
-  echo "Could not serve UITests/Site on port 8765 (is another server using it?)" >&2; exit 1
+   || ! curl -fsS http://127.0.0.1:$TEST_PORT/custom-list.txt | cmp -s - "$ROOT/UITests/Site/custom-list.txt"; then
+  echo "Could not serve UITests/Site on port $TEST_PORT (is another server using it?)" >&2; exit 1
 fi
 
 # A non-empty file isn't enough: a recorder that died mid-way leaves an unreadable one.

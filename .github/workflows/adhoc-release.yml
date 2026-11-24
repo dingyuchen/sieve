@@ -42,7 +42,7 @@ jobs:
             case "$status" in
               draft)
                 gh release upload "$tag" "${assets[@]}" --clobber
-                gh release edit "$tag" --draft=false --prerelease --latest=false
+                gh release edit "$tag" --draft=false --prerelease=false --latest=false
                 ;;
               published)
                 echo "Release $tag already has both assets."
@@ -54,7 +54,7 @@ jobs:
             esac
           else
             gh release create "$tag" "${assets[@]}" \
-              --target "$GITHUB_SHA" --prerelease --latest=false \
+              --target "$GITHUB_SHA" --latest=false \
               --title "Sieve Ad Hoc (${source_sha:0:12})" \
               --notes "Built from $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$source_sha for devices registered in the ad hoc provisioning profiles."
           fi

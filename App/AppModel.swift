@@ -15,6 +15,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var progress: String?
     @Published private(set) var blockerEnabled: [BlockerShard: Bool] = [:]
     @Published private(set) var dnsStats = (queries: 0, blocked: 0)
+    @Published private(set) var dnsError: String?
     @Published var lastError: String?
 
     let store = SettingsStore()
@@ -126,7 +127,7 @@ final class AppModel: ObservableObject {
         refreshReloadWarning()
     }
 
-    /// Shows the stored Safari problems, without hiding unrelated errors (e.g. DNS).
+    /// Shows the stored Safari problems, without hiding unrelated settings and update errors.
     private func refreshReloadWarning() {
         guard lastError == nil || lastError?.hasPrefix(Self.reloadErrorPrefix) == true else { return }
         lastError = settings.lastConversion.flatMap(Self.reloadErrorMessage)
@@ -625,9 +626,10 @@ final class AppModel: ObservableObject {
         guard persist({ $0.dnsEnabled = enabled }) else { return }
         do {
             try await tunnel.setEnabled(enabled)
+            if enabled { dnsError = nil }
         } catch {
             persist { $0.dnsEnabled = false }
-            lastError = "DNS protection: \(error.localizedDescription)"
+            dnsError = "DNS protection: \(error.localizedDescription)"
         }
     }
 
