@@ -14,6 +14,7 @@ const SieveCollapse = (() => {
   // How many otherwise empty wrappers around a blocked element are collapsed with it.
   const MAX_WRAPPERS = 3;
   const INVISIBLE_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "LINK", "META", "BR"]);
+  const VISIBILITY_ATTRIBUTES = ["class", "style", "hidden"];
 
   const isWebURL = (url) => /^https?:/i.test(url || "");
 
@@ -58,12 +59,14 @@ const SieveCollapse = (() => {
     const wrapperChild = new WeakMap(); // hidden wrapper → the child it was hidden around
     const collapsed = new WeakMap();  // blocked element → elements hidden because of it
     const pendingFrames = new Set();  // frames with a web URL that have not fired load
-    const lazySeen = new WeakSet();
+    const lazySeen = new WeakSet();   // lazy frames that came into view since they were tracked
+    const frameGen = new WeakMap();   // frame → generation, bumped each time it is (re)tracked
     let state = "waiting";            // waiting → active | stopped
     let queue = new Map();            // blocked element → recheck, while waiting for activate()
     let pageLoaded = false;
     let lazyObserver = null;
     let wrapperObserver = null;
+    let ancestorObserver = null;
     let mutations = null;
 
     function hide(el) {
@@ -138,31 +141,50 @@ const SieveCollapse = (() => {
       wrapperObserver ||= new MutationObserver(onWrapperMutations);
       wrapperObserver.observe(wrapper, {
         childList: true, subtree: true, characterData: true,
-        attributes: true, attributeFilter: ["class", "style", "hidden"],
+        attributes: true, attributeFilter: VISIBILITY_ATTRIBUTES,
       });
+      // A class on an ancestor can reveal content inside too (`.show .fallback`). A separate
+      // observer, so it cannot narrow the subtree options of a wrapper that is an ancestor.
+      ancestorObserver ||= new MutationObserver(onAncestorMutations);
+      for (let el = wrapper.parentElement; el; el = el.parentElement) {
+        ancestorObserver.observe(el, { attributes: true, attributeFilter: VISIBILITY_ATTRIBUTES });
+      }
+    }
+
+    function recheckWrapper(el, checked) {
+      if (!wrapperChild.has(el) || checked.has(el)) return;
+      checked.add(el);
+      if (!onlyHolds(el, wrapperChild.get(el))) { show(el); showWrappersAround(el); }
     }
 
     function onWrapperMutations(records) {
       const checked = new Set();
       for (const record of records) {
         const start = record.target.nodeType === 1 ? record.target : record.target.parentElement;
-        for (let el = start; el; el = el.parentElement) {
-          if (!wrapperChild.has(el) || checked.has(el)) continue;
-          checked.add(el);
-          if (!onlyHolds(el, wrapperChild.get(el))) { show(el); showWrappersAround(el); }
-        }
+        for (let el = start; el; el = el.parentElement) recheckWrapper(el, checked);
+      }
+    }
+
+    function onAncestorMutations(records) {
+      const checked = new Set();
+      const targets = new Set(records.map((record) => record.target));
+      for (const target of targets) {
+        target.querySelectorAll("[data-sieve-collapsed]").forEach((el) => recheckWrapper(el, checked));
       }
     }
 
     function forgetFrame(frame) {
       pendingFrames.delete(frame);
+      lazySeen.delete(frame);
       if (lazyObserver) lazyObserver.unobserve(frame);
     }
 
     const frameStillBlocked = (frame) => () => pendingFrames.has(frame) && frameLooksBlocked(frame);
 
-    function checkFrame(frame) {
-      if (!pendingFrames.has(frame)) return;
+    // `gen` is the generation a timer was set for; a frame tracked again since then (new src,
+    // or removed and reinserted) has its own timer, so the stale one does nothing.
+    function checkFrame(frame, gen = frameGen.get(frame)) {
+      if (!pendingFrames.has(frame) || gen !== frameGen.get(frame)) return;
       if (!frame.isConnected) { forgetFrame(frame); return; }
       // A lazy frame below the fold has not been asked to load yet; judge it once it is in view.
       if ((frame.getAttribute("loading") || "").toLowerCase() === "lazy" && !lazySeen.has(frame)) {
@@ -170,9 +192,11 @@ const SieveCollapse = (() => {
         lazyObserver ||= new IntersectionObserver((entries) => {
           for (const entry of entries) {
             if (!entry.isIntersecting) continue;
-            lazyObserver.unobserve(entry.target);
-            lazySeen.add(entry.target);
-            setTimeout(() => checkFrame(entry.target), graceMs);
+            const frame = entry.target;
+            const seenGen = frameGen.get(frame);
+            lazyObserver.unobserve(frame);
+            lazySeen.add(frame);
+            setTimeout(() => checkFrame(frame, seenGen), graceMs);
           }
         });
         lazyObserver.observe(frame);
@@ -183,6 +207,9 @@ const SieveCollapse = (() => {
 
     function trackFrame(frame) {
       if (!isWebURL(frame.src)) return;
+      const gen = (frameGen.get(frame) || 0) + 1;
+      frameGen.set(frame, gen);
+      forgetFrame(frame);  // a new navigation: forget whether a lazy frame was in view
       pendingFrames.add(frame);
       // Before page load there is no need for a timer: window load waits for every frame
       // that is going to load, so whatever is still blank at that point was blocked.
@@ -190,7 +217,7 @@ const SieveCollapse = (() => {
       // WebKit shows no difference between a blocked frame and a slow one (same about:blank,
       // readyState and timing), so a legitimate frame slower than that is hidden until its
       // load event shows it again. Ad scripts add most ad frames after load, so these count.
-      if (pageLoaded) setTimeout(() => checkFrame(frame), graceMs);
+      if (pageLoaded) setTimeout(() => checkFrame(frame, gen), graceMs);
     }
 
     function trackFramesIn(node) {
@@ -219,7 +246,12 @@ const SieveCollapse = (() => {
       if (!isWebURL(url)) return;
       const stillBlocked = () => imageWasBlocked(img, url);
       // Wait for the page's own onerror handler, which may swap in a fallback image.
-      setTimeout(() => { if (stillBlocked()) collapse(img, stillBlocked); }, 0);
+      setTimeout(() => {
+        if (stillBlocked()) collapse(img, stillBlocked);
+        // The page gave a collapsed image a new source, which failed in the ordinary way (it
+        // reached the network): show it like any other broken image.
+        else if ((img.currentSrc || img.src) === url) restore(img);
+      }, 0);
     }
 
     function onLoad(event) {
@@ -266,6 +298,7 @@ const SieveCollapse = (() => {
         mutations.disconnect();
         if (lazyObserver) lazyObserver.disconnect();
         if (wrapperObserver) wrapperObserver.disconnect();
+        if (ancestorObserver) ancestorObserver.disconnect();
         pendingFrames.clear();
         for (const ref of hiddenRefs) { const el = ref.deref(); if (el) show(el); }
         hiddenRefs.clear();

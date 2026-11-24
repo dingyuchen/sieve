@@ -58,10 +58,15 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         // Unreadable settings: inject nothing rather than ignore the user's exemptions.
         guard let settings = try? SettingsStore().loadStrict() else { return [:] }
         if settings.isAllowlisted(host) { return ["allowlisted": true] }
-        guard let index = loadIndex() else { return [:] }
+        // From here the site is known not to be allowlisted; say so explicitly, since the
+        // content script only collapses blocked elements on an explicit `false`.
+        guard let index = loadIndex() else { return ["allowlisted": false] }
         let match = index.match(host: host, allowlist: settings.allowlistSet)
         guard let data = try? JSONEncoder().encode(match),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+              var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return ["allowlisted": false]
+        }
+        object["allowlisted"] = false
         return object
     }
 

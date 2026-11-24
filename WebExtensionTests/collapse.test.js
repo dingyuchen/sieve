@@ -242,3 +242,57 @@ test("a lazy frame is judged only after it comes into view", async () => {
   assert.deepEqual(collapsed(w), ["blocked"]);
   assert.equal(observed.size, 0);
 });
+
+test("a collapsed image whose replacement source fails in the ordinary way is shown again", async () => {
+  const w = await load(PAGE, { timed: ["https://site.example/missing.png"] });
+  w.SieveCollapse.watch().activate();
+  fail(w, "ad");
+  await tick();
+  assert.deepEqual(collapsed(w), ["outer", "inner", "link", "ad"]);
+  w.document.getElementById("ad").src = "https://site.example/missing.png";  // a 404
+  fail(w, "ad");
+  await tick();
+  assert.deepEqual(collapsed(w), []);
+});
+
+test("a collapsed wrapper is shown again when an ancestor class reveals a fallback", async () => {
+  const html = `<!doctype html><head><style>.fallback { display: none; } .show .fallback { display: block; }</style></head>
+    <body><p>Text</p><section id="sec"><div id="wrap"><img id="a" src="https://ads.example/a.png"><span class="fallback">Image unavailable</span></div></section></body>`;
+  const w = await load(html);
+  w.SieveCollapse.watch().activate();
+  fail(w, "a");
+  await tick();
+  assert.deepEqual(collapsed(w), ["sec", "wrap", "a"]);
+  w.document.body.classList.add("show");
+  await tick();
+  assert.deepEqual(collapsed(w), ["a"]);
+});
+
+test("a lazy frame reinserted with a new source is judged again only once in view", async () => {
+  const w = await load(`<!doctype html><body><p>Text</p></body>`);
+  const observed = new Set();
+  let callback = null;
+  w.IntersectionObserver = class {
+    constructor(cb) { callback = cb; }
+    observe(el) { observed.add(el); }
+    unobserve(el) { observed.delete(el); }
+    disconnect() { observed.clear(); }
+  };
+  w.addEventListener("load", (e) => { if (e.isTrusted && e.target !== w.document) e.stopImmediatePropagation(); }, true);
+  w.SieveCollapse.watch({ frameGraceMs: 20 }).activate();
+  const frame = w.document.createElement("iframe");
+  frame.id = "frame";
+  frame.setAttribute("loading", "lazy");
+  frame.src = "https://example.org/first";
+  Object.defineProperty(frame, "contentWindow", { value: { location: { href: "about:blank" } } });
+  w.document.body.appendChild(frame);
+  await tick(30);
+  callback([{ target: frame, isIntersecting: true }]);  // in view: its grace timer starts
+  frame.remove();
+  await tick();
+  frame.src = "https://example.org/second";
+  w.document.body.appendChild(frame);  // back, but off screen
+  await tick(60);
+  assert.deepEqual(collapsed(w), []);
+  assert.equal(observed.has(frame), true);
+});

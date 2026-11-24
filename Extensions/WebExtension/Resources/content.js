@@ -27,8 +27,11 @@
     .catch(() => collapser.stop());
 
   function apply(rules) {
-    if (!rules || rules.allowlisted) { collapser.stop(); return; }
-    collapser.activate();
+    // Collapse only when the native side confirmed the site is not allowlisted; an empty reply
+    // (an error, or settings that can't be read) leaves the page as Safari rendered it.
+    if (rules && rules.allowlisted === false) collapser.activate();
+    else collapser.stop();
+    if (!rules || rules.allowlisted) return;
     const scriptlets = rules.scriptlets || [];
     const scripts = rules.scripts || [];
     const code = SieveScriptlets.build(scriptlets);
