@@ -62,8 +62,12 @@ final class SafariSettingsLauncher: ObservableObject {
         settingsHandoffTarget = target
         let request = UUID()
         safariSettingsRequest = request
-        SFSafariSettings.openExtensionsSettings(forIdentifiers: identifiers) { error in
-            self.finishOpeningSafariSettings(request, opened: error == nil)
+        SFSafariSettings.openExtensionsSettings(forIdentifiers: identifiers) { [weak self] error in
+            // SafariServices doesn't promise to call this on the main thread.
+            let opened = error == nil
+            Task { @MainActor in
+                self?.finishOpeningSafariSettings(request, opened: opened)
+            }
         }
     }
 
