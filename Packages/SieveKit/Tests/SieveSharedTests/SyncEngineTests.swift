@@ -1,6 +1,6 @@
 import FilterKit
 import Foundation
-import SieveShared
+@testable import SieveShared
 import XCTest
 
 final class SyncEngineTests: XCTestCase {
@@ -174,12 +174,14 @@ final class SyncEngineTests: XCTestCase {
         await iterator.next()
         do {
             try SettingsStore(paths: paths).update { $0.userRules = "||new.example^" }
-            await engine.run()
         } catch {
             resume.signal()
             throw error
         }
+        let second = Task { await engine.run() }
+        while await !engine.rerunRequested { await Task.yield() }
         resume.signal()
+        await second.value
         await running.value
         XCTAssertEqual(compiler.buildCount, 2)
         XCTAssertEqual(compiler.publishCount, 1)
@@ -262,13 +264,45 @@ final class SyncEngineTests: XCTestCase {
         let engine = SyncEngine(paths: paths, downloader: ScriptedDownloader(), compiler: compiler, reloader: reloader)
         await reloader.setScript([.hook {
             try SettingsStore(paths: paths).update { $0.allowlist = ["second-pass.example"] }
-            await engine.run()
+            // Awaiting here would wait for this very run to finish.
+            Task { await engine.run() }
+            while await !engine.rerunRequested { await Task.yield() }
         }])
         await engine.run()
         let calls = await reloader.calls
         XCTAssertEqual(calls, [.general] + BlockerShard.allCases)
         XCTAssertEqual(compiler.buildCount, 1)
         XCTAssertEqual(Reconciler(paths: paths, reloader: reloader).owedShards(), [])
+    }
+
+    func testRunDuringRunReturnsAfterItsForcedDownload() async throws {
+        let paths = try fixture()
+        let list = FilterListConfig(id: "test", name: "Test", url: URL(string: "https://example.com/list")!,
+                                    target: .contentBlocker(.general), enabled: true)
+        try SettingsStore(paths: paths).update { $0.lists.append(list) }
+        let downloader = ScriptedDownloader([list.id: [.downloaded(Data("||ads.example^".utf8), etag: "first", lastModified: nil),
+                                                       .notModified]])
+        let reloader = ScriptedReloader(paths)
+        let engine = SyncEngine(paths: paths, downloader: downloader, compiler: TrackingCompiler(paths), reloader: reloader)
+        let (reloading, reloadingSignal) = AsyncStream.makeStream(of: Void.self)
+        let (proceed, proceedSignal) = AsyncStream.makeStream(of: Void.self)
+        await reloader.setScript([.hook {
+            reloadingSignal.yield()
+            for await _ in proceed { break }
+        }])
+        let first = Task { await engine.run() }
+        var iterator = reloading.makeAsyncIterator()
+        await iterator.next()
+        let second = Task {
+            await engine.run(forceDownload: true)
+            return await downloader.calls
+        }
+        while await !engine.rerunRequested { await Task.yield() }
+        proceedSignal.yield()
+        let requests = await second.value
+        XCTAssertEqual(requests.map { $0.previous?.etag }, [nil, "first"], "returned only after the forced download")
+        XCTAssertEqual(Reconciler(paths: paths, reloader: reloader).owedShards(), [])
+        await first.value
     }
 
     func testScheduleRunDebouncesEdits() async throws {

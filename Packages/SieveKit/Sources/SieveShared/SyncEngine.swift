@@ -25,7 +25,7 @@ public actor SyncEngine {
     private let debounce: Duration
     private let onProgress: @Sendable (Progress) -> Void
 
-    private var running = false
+    private var current: Task<Void, Never>?
     private var again = false
     private var forceDownloadRequested = false
     private var debounceTask: Task<Void, Never>?
@@ -46,17 +46,34 @@ public actor SyncEngine {
         self.onProgress = onProgress
     }
 
-    /// Reconciles shared state, optionally refreshing all enabled lists first.
+    /// Whether a caller asked for another pass of the run in progress.
+    var rerunRequested: Bool { again }
+
+    /// Reconciles shared state, optionally refreshing all enabled lists first. A call during a
+    /// run asks it for another pass and returns when that run, extra pass included, finishes.
+    /// Cancelling any caller stops the run; it is safe to interrupt at any point.
     public func run(forceDownload: Bool = false) async {
         forceDownloadRequested = forceDownloadRequested || forceDownload
-        if running {
+        let task: Task<Void, Never>
+        if let current {
             again = true
-            return
+            task = current
+        } else {
+            // Runs on this actor, so it can't start (or clear `current`) before this assignment.
+            task = Task { await runPasses() }
+            current = task
         }
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
 
-        running = true
+    private func runPasses() async {
+        // Synchronous after the last check of `again`, so no request can be missed.
         defer {
-            running = false
+            current = nil
             onProgress(.idle)
         }
         repeat {
