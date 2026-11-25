@@ -13,24 +13,17 @@ struct ProtectionView: View {
                 advancedSection
                 DNSSection(tunnel: model.tunnel)
                 rulesSection
-                if let error = model.lastError {
-                    Section {
-                        Label(error, systemImage: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                            .font(.footnote)
-                    }
-                }
+                statusSection
             }
             .navigationTitle("Sieve")
-            .refreshable { await model.updateFilters(download: true) }
+            .refreshable { await model.sync(forceDownload: true) }
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
                     Button {
-                        Task { await model.updateFilters(download: true) }
+                        Task { await model.sync(forceDownload: true) }
                     } label: {
                         Label("Update filters", systemImage: "arrow.clockwise")
                     }
-                    .disabled(model.isUpdating)
                 }
             }
             .safeAreaInset(edge: .bottom) { UpdateStatusBar() }
@@ -40,6 +33,50 @@ struct ProtectionView: View {
     }
 
     // MARK: Sections
+
+    @ViewBuilder
+    private var statusSection: some View {
+        let failedShards = BlockerShard.allCases.filter { model.safari[$0]?.lastError != nil }
+        let rejectedShards = BlockerShard.allCases.filter { model.safari[$0]?.rejected != nil }
+        if model.settingsIssue != nil || model.buildError != nil || !failedShards.isEmpty || !rejectedShards.isEmpty {
+            Section {
+                if let issue = model.settingsIssue {
+                    statusLabel(settingsMessage(for: issue))
+                }
+                if let error = model.buildError {
+                    statusLabel("Conversion failed: \(error)")
+                }
+                ForEach(rejectedShards, id: \.self) { shard in
+                    if let rejection = model.safari[shard]?.rejected {
+                        statusLabel("Safari rejected the new \(shard.displayName) rules and kept the previous ones: \(rejection)")
+                    }
+                }
+                if !failedShards.isEmpty {
+                    statusLabel("Safari could not load: \(failedShards.map(\.displayName).joined(separator: ", "))")
+                }
+            }
+        }
+    }
+
+    private func statusLabel(_ message: String) -> some View {
+        Label(message, systemImage: "exclamationmark.triangle.fill")
+            .foregroundStyle(.orange)
+            .font(.footnote)
+    }
+
+    private func settingsMessage(for issue: AppModel.SettingsIssue) -> String {
+        switch issue {
+        case .unreadable:
+            return "Can't read Sieve's settings right now. Unlock your device and reopen Sieve."
+        case .damagedReset(let keptAs):
+            let message = "Your settings were damaged and have been reset."
+            return message + (keptAs.map { " A copy was kept as \($0)." } ?? "")
+        case .damagedNotKept(let error):
+            return "Your settings are damaged and couldn't be backed up: \(error)"
+        case .saveFailed(let error):
+            return "Couldn't save settings: \(error)"
+        }
+    }
 
     private var safariSection: some View {
         Section {
@@ -81,7 +118,7 @@ struct ProtectionView: View {
                 StatusIcon(active: true, symbol: "wand.and.stars")
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Advanced protection").font(.headline)
-                    Text("\(model.settings.lastConversion?.advancedRuleCount ?? 0) scriptlet & cosmetic rules")
+                    Text("\(model.build?.advancedRuleCount ?? 0) scriptlet & cosmetic rules")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
@@ -105,16 +142,16 @@ struct ProtectionView: View {
 
     private var rulesSection: some View {
         Section("Rules") {
-            if let summary = model.settings.lastConversion {
+            if let build = model.build {
                 ForEach(BlockerShard.allCases, id: \.self) { shard in
-                    LabeledContent(shard.displayName, value: (summary.ruleCounts[shard.rawValue] ?? 0).formatted())
+                    LabeledContent(shard.displayName, value: (build.ruleCounts[shard.rawValue] ?? 0).formatted())
                 }
-                LabeledContent("DNS domains", value: summary.dnsDomainCount.formatted())
-                LabeledContent("Unsupported (skipped)", value: summary.unsupportedCount.formatted())
-                if let count = summary.truncatedCount, count > 0 {
-                    LabeledContent("Over Safari's limit (skipped)", value: count.formatted())
+                LabeledContent("DNS domains", value: build.dnsDomainCount.formatted())
+                LabeledContent("Unsupported (skipped)", value: build.unsupportedCount.formatted())
+                if build.truncatedCount > 0 {
+                    LabeledContent("Over Safari's limit (skipped)", value: build.truncatedCount.formatted())
                 }
-                LabeledContent("Last updated", value: summary.date.formatted(date: .abbreviated, time: .shortened))
+                LabeledContent("Last updated", value: build.date.formatted(date: .abbreviated, time: .shortened))
             } else {
                 Text("Filters have not been downloaded yet.").foregroundStyle(.secondary)
             }

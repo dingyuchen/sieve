@@ -113,15 +113,13 @@ final class SieveFlowTests: XCTestCase {
         waitFor(app.navigationBars["Filters"])
         pause(1.5)
 
-        // Turn on EasyList (off by default) and apply.
+        // Turn on EasyList (off by default).
         let easyList = app.switches.matching(NSPredicate(format: "label BEGINSWITH 'EasyList,'")).firstMatch
         waitFor(easyList)
         XCTAssertEqual(easyList.value as? String, "0")
         sieve.flip(easyList)
-        pause()
         XCTAssertEqual(easyList.value as? String, "1", "EasyList did not switch on")
-        waitFor(app.buttons["Apply changes"]).tap()
-        waitFor(sieve.busy.firstMatch, timeout: 10, "Apply changes did not start an update")
+        waitFor(sieve.busy.firstMatch, timeout: 10, "Toggling a list did not start an update")
         sieve.waitForUpdateToFinish(self)
         pause()
         let easyListRow = app.switches.matching(NSPredicate(format: "label BEGINSWITH 'EasyList,'")).firstMatch
@@ -150,7 +148,7 @@ final class SieveFlowTests: XCTestCase {
         pause()
         let custom = app.switches.matching(NSPredicate(format: "label BEGINSWITH 'Sieve test list'")).firstMatch
         waitFor(custom, timeout: 5, "Custom list did not appear under Ads")
-        waitFor(app.buttons["Apply changes"]).tap()
+        pause(2)
         sieve.waitForUpdateToFinish(self)
         pause()
         XCTAssertTrue(custom.label.contains("Updated"), "Custom list should download, shows: \(custom.label)")
@@ -162,7 +160,7 @@ final class SieveFlowTests: XCTestCase {
         safari.expectPage(["clist": "HIDDEN", "list": "BLOCKED"], timeout: 40, self, "Custom list rule:")
         pause(2)
 
-        // Swipe to delete the custom list and apply again.
+        // Swipe to delete the custom list.
         app.activate()
         waitFor(custom)
         custom.swipeLeft(); pause(0.8)
@@ -175,7 +173,7 @@ final class SieveFlowTests: XCTestCase {
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2)).tap()
         // Turn EasyList back off.
         sieve.flip(easyListRow); pause(0.8)
-        waitFor(app.buttons["Apply changes"]).tap()
+        pause(2)
         sieve.waitForUpdateToFinish(self)
         pause()
 

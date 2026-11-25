@@ -5,7 +5,6 @@ import SwiftUI
 struct FiltersView: View {
     @EnvironmentObject private var model: AppModel
     @State private var showingAdd = false
-    @State private var hasPendingChanges = false
 
     private var groups: [(title: String, footer: String, target: FilterListConfig.Target)] {
         BlockerShard.allCases.filter { $0 != .custom }.map {
@@ -19,7 +18,7 @@ struct FiltersView: View {
                 ForEach(groups, id: \.title) { group in
                     Section {
                         ForEach(model.settings.lists.filter { $0.target == group.target }) { list in
-                            FilterListRow(list: binding(for: list))
+                            FilterListRow(list: binding(for: list), download: model.downloads[list.id])
                                 .deleteDisabled(!list.isCustom)  // built-in lists can only be switched off
                         }
                         .onDelete { offsets in delete(offsets, in: group.target) }
@@ -36,23 +35,7 @@ struct FiltersView: View {
                     Button { showingAdd = true } label: { Label("Add list", systemImage: "plus") }
                 }
             }
-            .safeAreaInset(edge: .bottom) {
-                VStack {
-                    if hasPendingChanges && !model.isUpdating {
-                        Button {
-                            hasPendingChanges = false
-                            Task { await model.updateFilters(download: false) }
-                        } label: {
-                            Text("Apply changes").frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
-                        .padding(.horizontal)
-                        .padding(.bottom, 8)
-                    }
-                    UpdateStatusBar()
-                }
-            }
+            .safeAreaInset(edge: .bottom) { UpdateStatusBar() }
             .sheet(isPresented: $showingAdd) {
                 AddFilterListView { list in
                     commit { $0.append(list) }
@@ -83,31 +66,23 @@ struct FiltersView: View {
         commit { $0.removeAll { ids.contains($0.id) } }
     }
 
-    /// Applies a list edit to the stored lists only if it's saved (`persist` shows why not),
-    /// so "Apply changes" only ever offers to convert what's stored.
     @discardableResult
     private func commit(_ edit: (inout [FilterListConfig]) -> Void) -> Bool {
-        var changed = false
-        let saved = model.persist { settings in
-            let before = settings.lists
-            edit(&settings.lists)
-            changed = settings.lists != before
-        }
-        if saved, changed { hasPendingChanges = true }
-        return saved
+        model.persist { edit(&$0.lists) }
     }
 }
 
 private struct FilterListRow: View {
     @Binding var list: FilterListConfig
+    let download: DownloadRecord?
 
     var body: some View {
         Toggle(isOn: $list.enabled) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(list.name)
-                if let error = list.lastError {
+                if let error = download?.lastError {
                     Text(error).font(.caption).foregroundStyle(.red)
-                } else if let date = list.lastUpdated {
+                } else if let date = download?.date {
                     Text("Updated \(date.formatted(.relative(presentation: .named)))")
                         .font(.caption)
                         .foregroundStyle(.secondary)

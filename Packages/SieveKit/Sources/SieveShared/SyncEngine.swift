@@ -7,6 +7,14 @@ public actor SyncEngine {
         public var phase: Phase
         public var completed: Int
         public var total: Int
+
+        public init(phase: Phase, completed: Int, total: Int) {
+            self.phase = phase
+            self.completed = completed
+            self.total = total
+        }
+
+        public static let idle = Progress(phase: .idle, completed: 0, total: 0)
     }
 
     private let paths: SharedPaths
@@ -49,7 +57,7 @@ public actor SyncEngine {
         running = true
         defer {
             running = false
-            onProgress(Progress(phase: .idle, completed: 0, total: 0))
+            onProgress(.idle)
         }
         repeat {
             again = false

@@ -7,7 +7,7 @@ websites, and screen-record each flow.
 | Flow | What it does |
 |---|---|
 | `test01_Onboarding` | Erased device → first launch downloads and converts lists → enable all six extensions from Safari's page menu → grant Sieve Advanced → test page blocked |
-| `test02_Filters` | Turn on EasyList and apply → add a custom list (URL validation) → its rule hides an element in Safari → swipe to delete it (built-in lists can't be deleted) |
+| `test02_Filters` | Turn on EasyList → add a custom list (URL validation) → its rule hides an element in Safari → swipe to delete it (built-in lists can't be deleted) |
 | `test03_MyRules` | Rules for every layer (network, CSS, `:has-text()`, scriptlet) → Save → all five checks blocked in Safari |
 | `test04_Allowlist` | Validate and add a domain → page unprotected → swipe to remove → protected again |
 | `test05_SafariPopupToggle` | Sieve Advanced popup → turn off / back on for the site → the app's allowlist follows |
