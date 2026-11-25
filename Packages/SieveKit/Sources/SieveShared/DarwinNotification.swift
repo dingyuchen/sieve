@@ -5,6 +5,7 @@ public struct DarwinNotification: Sendable {
     public let name: String
 
     public static let settingsChanged = DarwinNotification(name: "sieve.settings-changed")
+    public static let safariWebsiteAccessChanged = DarwinNotification(name: "sieve.safari-website-access-changed")
     public static let dnsBlocklistChanged = DarwinNotification(name: "sieve.dns-blocklist-changed")
 
     public func post() {
