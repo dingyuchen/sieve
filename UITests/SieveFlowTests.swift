@@ -28,8 +28,17 @@ final class SieveFlowTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["0 of 5 enabled"].exists, "Blockers should start disabled")
 
         // The Safari section links to Safari's extension settings.
-        openAndReturnFromSafariExtensionSettings(recording: true)
+        let limitNote = app.staticTexts.matching(identifier: "safari-settings-limit-note").firstMatch
+        XCTAssertFalse(limitNote.exists, "Fresh onboarding should start with a full request budget")
+        let openedSettings = openAndReturnFromSafariExtensionSettings(recording: true)
+        XCTAssertFalse(limitNote.exists, "One tap should leave a request available")
+        if openedSettings {
+            waitFor(app.staticTexts["safari-settings-retry-hint"])
+        }
         openAndReturnFromSafariExtensionSettings()
+        if #available(iOS 26.2, *) {
+            waitFor(limitNote, timeout: 5, "Two taps should use the shared request budget")
+        }
         pause()
         app.swipeUp(); pause(0.8); app.swipeUp(); pause(2)
         XCTAssertGreaterThan(sieve.ruleCount("Ads") ?? 0, 1000, "Ads shard should have rules")
@@ -409,7 +418,8 @@ final class SieveFlowTests: XCTestCase {
         sieve.app.buttons.matching(NSPredicate(format: "label ENDSWITH %@", "Open Safari Extension Settings"))
     }
 
-    private func openAndReturnFromSafariExtensionSettings(recording: Bool = false) {
+    @discardableResult
+    private func openAndReturnFromSafariExtensionSettings(recording: Bool = false) -> Bool {
         let app = sieve.app
         let settings = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
         let instructions = app.alerts["Safari Extension Settings"]
@@ -419,16 +429,17 @@ final class SieveFlowTests: XCTestCase {
 
         let button = waitFor(safariExtensionSettingsButtons.firstMatch)
         guard waitUntil(timeout: 5, "The settings button should be ready for another tap", { button.isEnabled }) else {
-            return
+            return false
         }
         button.tap()
         guard waitUntil(timeout: 10, "Expected Safari Extensions or manual instructions", {
             if settings.state == .runningForeground { return extensionPage.exists }
             return instructions.exists
-        }) else { return }
+        }) else { return false }
 
         if recording { attachScreenshot("Safari extension settings from Sieve") }
-        if settings.state == .runningForeground {
+        let openedSettings = settings.state == .runningForeground
+        if openedSettings {
             // Return the way a person would: the system's "Return to Sieve" breadcrumb, which
             // SpringBoard draws in the status bar (seen as "breadcrumb" on the iOS 27 Simulator).
             let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
@@ -446,5 +457,6 @@ final class SieveFlowTests: XCTestCase {
             instructions.buttons["OK"].tap()
         }
         waitFor(app.navigationBars["Sieve"])
+        return openedSettings
     }
 }
