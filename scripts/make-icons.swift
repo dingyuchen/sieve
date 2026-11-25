@@ -16,11 +16,30 @@ func write(_ ctx: CGContext, to url: URL) {
     guard CGImageDestinationFinalize(dest) else { fatalError("could not write \(url.path)") }
 }
 
-/// Downscales the app icon to an opaque square PNG.
+/// The iOS app-icon outline: a superellipse (|x|^5 + |y|^5 = 1), which closely matches
+/// the continuous-corner squircle iOS masks app icons with.
+func squircle(size s: CGFloat) -> CGPath {
+    let path = CGMutablePath()
+    let n: CGFloat = 5, r = s / 2, steps = 720
+    for i in 0..<steps {
+        let t = CGFloat(i) / CGFloat(steps) * 2 * .pi
+        let c = cos(t), sn = sin(t)
+        let p = CGPoint(x: r + r * copysign(pow(abs(c), 2 / n), c), y: r + r * copysign(pow(abs(sn), 2 / n), sn))
+        i == 0 ? path.move(to: p) : path.addLine(to: p)
+    }
+    path.closeSubpath()
+    return path
+}
+
+/// Downscales the app icon and masks it to the app-icon shape. Safari shows the extension's
+/// manifest icons as-is (unlike app icons, which iOS masks), so without the mask Sieve
+/// Advanced is the one square icon among the rounded content blockers in Manage Extensions.
 func resize(_ image: CGImage, size: Int, to url: URL) {
     let ctx = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: 0, space: space,
-                        bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
     ctx.interpolationQuality = .high
+    ctx.addPath(squircle(size: CGFloat(size)))
+    ctx.clip()
     ctx.draw(image, in: CGRect(x: 0, y: 0, width: size, height: size))
     write(ctx, to: url)
 }
