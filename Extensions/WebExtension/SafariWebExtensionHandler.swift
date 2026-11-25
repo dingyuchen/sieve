@@ -96,13 +96,17 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
             await reconciler.reconcile(rollback: false)
             continuation.finish()
         }
+        // Every blocker reloads with the new allowlist, one at a time, and Safari compiles each
+        // in turn (about 20 s for a large shard in the Simulator), so the popup normally waits
+        // for all of them. The limit is only a backstop against a reload that never returns:
+        // then it reports "pending" and the app finishes the rest on its next run.
         // Cancelling the stream wait lets the group exit while reconciliation continues.
         await withTaskGroup(of: Void.self) { group in
             group.addTask {
                 for await _ in completion {}
             }
             group.addTask {
-                try? await Task.sleep(for: .seconds(20))
+                try? await Task.sleep(for: .seconds(180))
             }
             await group.next()
             group.cancelAll()
