@@ -56,6 +56,9 @@ public struct PipelineOutput: Sendable {
 /// On-device conversion: filter list text → Safari shards + Web Extension rules.
 /// This mirrors AdGuard's approach of converting locally, so no server is needed.
 public struct FilterPipeline: Sendable {
+    /// Bump whenever the same input produces different shards, advanced.json, or dns.bin.
+    public static let compilerVersion = 1
+
     public var converter: SafariConverter
 
     public init(converter: SafariConverter = SafariConverter()) {

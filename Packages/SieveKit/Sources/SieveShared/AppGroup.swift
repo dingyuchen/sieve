@@ -76,10 +76,16 @@ public struct SharedPaths: Sendable {
 
     public func listText(id: String) -> URL { listsDirectory.appendingPathComponent("\(id).txt") }
     public func shard(_ shard: BlockerShard) -> URL { shardsDirectory.appendingPathComponent("\(shard.rawValue).json") }
-    public func shardBackup(_ shard: BlockerShard) -> URL { shardsDirectory.appendingPathComponent("\(shard.rawValue).previous.json") }
+    public var downloads: URL { root.appendingPathComponent("downloads.json") }
+    public var build: URL { root.appendingPathComponent("build.json") }
+    public var safariState: URL { root.appendingPathComponent("safari.json") }
+    public var servedDirectory: URL { root.appendingPathComponent("served", isDirectory: true) }
+    public var goodDirectory: URL { root.appendingPathComponent("good", isDirectory: true) }
+    public func served(_ shard: BlockerShard) -> URL { servedDirectory.appendingPathComponent("\(shard.rawValue).json") }
+    public func good(_ shard: BlockerShard) -> URL { goodDirectory.appendingPathComponent("\(shard.rawValue).json") }
 
     public func createDirectories() throws {
-        for dir in [listsDirectory, shardsDirectory] {
+        for dir in [listsDirectory, shardsDirectory, servedDirectory, goodDirectory] {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
     }
