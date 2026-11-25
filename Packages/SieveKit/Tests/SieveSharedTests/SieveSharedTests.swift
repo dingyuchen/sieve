@@ -30,7 +30,7 @@ final class ContentBlockerMergerTests: XCTestCase {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let base = dir.appendingPathComponent("shard.json")
         try ContentBlockerRule.encode([rule("a")]).write(to: base)
-        XCTAssertEqual(try ContentBlockerMerger.merge(base: base, allowlist: [], output: dir.appendingPathComponent("out.json")), base,
+        XCTAssertEqual(try ContentBlockerMerger.merge(base: base, allowlist: [], output: dir.appendingPathComponent("out.json")).url, base,
                        "no exemptions: the shard itself, uncopied")
         try Data("[{\"a\":".utf8).write(to: base)
         XCTAssertThrowsError(try ContentBlockerMerger.merge(base: base, allowlist: [], output: dir.appendingPathComponent("out.json")),
@@ -41,9 +41,28 @@ final class ContentBlockerMergerTests: XCTestCase {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let out = dir.appendingPathComponent("out.json")
-        let url = try ContentBlockerMerger.merge(base: dir.appendingPathComponent("missing.json"), allowlist: [], output: out)
-        let decoded = try JSONDecoder().decode([ContentBlockerRule].self, from: Data(contentsOf: url))
+        let merged = try ContentBlockerMerger.merge(base: dir.appendingPathComponent("missing.json"), allowlist: [], output: out)
+        let decoded = try JSONDecoder().decode([ContentBlockerRule].self, from: Data(contentsOf: merged.url))
         XCTAssertEqual(decoded.count, 1)
+        XCTAssertEqual(merged.shardHash, Digest.sha256(Data("[]".utf8)), "a missing shard is served as no rules")
+    }
+
+    func testMergeReturnsHashOfBytesItRead() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let base = dir.appendingPathComponent("shard.json")
+        let old = try ContentBlockerRule.encode([rule("old")])
+        try old.write(to: base)
+        let merged = try ContentBlockerMerger.merge(base: base, allowlist: ["x.com"], output: dir.appendingPathComponent("out.json"))
+        // The app publishes a new shard (atomically) after the merge read the old one.
+        try ContentBlockerRule.encode([rule("new")]).write(to: base, options: .atomic)
+        XCTAssertEqual(merged.shardHash, Digest.sha256(old))
+        let served = try JSONDecoder().decode([ContentBlockerRule].self, from: Data(contentsOf: merged.url))
+        XCTAssertEqual(served.first?.trigger.urlFilter, "old")
+
+        let direct = try ContentBlockerMerger.merge(base: base, allowlist: [], output: dir.appendingPathComponent("out2.json"))
+        XCTAssertEqual(direct.shardHash, try Digest.sha256(fileAt: base))
     }
 
     func testInaccessibleShardIsNotMissing() throws {
