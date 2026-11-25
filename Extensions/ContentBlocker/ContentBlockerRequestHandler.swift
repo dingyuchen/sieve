@@ -14,7 +14,7 @@ final class ContentBlockerRequestHandler: NSObject, NSExtensionRequestHandling {
         // Safari keeps the rules it has.
         let settings: SieveSettings
         do {
-            settings = try SettingsStore(paths: paths).loadStrict()
+            settings = try SettingsStore(paths: paths).load()
         } catch {
             NSLog("Sieve: can't read settings for \(shard.rawValue): \(error)")
             context.cancelRequest(withError: error)
@@ -38,6 +38,16 @@ final class ContentBlockerRequestHandler: NSObject, NSExtensionRequestHandling {
             return
         }
 
+        do {
+            // The app is the only shard writer and publishes before reconciling, so it
+            // does not rewrite the shard while serving its reload.
+            let hash = try Digest.sha256(fileAt: paths.shard(shard)) ?? Digest.sha256(Data())
+            try ServedStore(paths: paths).recordServe(
+                shard, shardHash: hash, allowlistDigest: Digest.allowlist(settings.allowlist)
+            )
+        } catch {
+            NSLog("Sieve: recording serve for \(shard.rawValue) failed: \(error)")
+        }
         let item = NSExtensionItem()
         item.attachments = [NSItemProvider(contentsOf: url)].compactMap { $0 }
         context.completeRequest(returningItems: [item], completionHandler: nil)
