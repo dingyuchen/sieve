@@ -204,7 +204,7 @@ Ad hoc builds don't need Developer Mode turned on. Use any of these methods:
 ## Testing
 
 ```sh
-# Core logic (43 FilterKit + 6 SieveShared tests; includes a WebKit compile check)
+# Core logic: FilterKit and SieveShared XCTest suites (includes a WebKit compile check)
 cd Packages/SieveKit && swift test
 
 # Web extension scripts
