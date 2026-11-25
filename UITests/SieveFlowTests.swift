@@ -429,10 +429,17 @@ final class SieveFlowTests: XCTestCase {
 
         if recording { attachScreenshot("Safari extension settings from Sieve") }
         if settings.state == .runningForeground {
-            let returnToSieve = settings.statusBars.buttons["Sieve"]
-            if returnToSieve.isHittable {
-                returnToSieve.tap()
+            // Return the way a person would: the system's "Return to Sieve" breadcrumb, which
+            // SpringBoard draws in the status bar (seen as "breadcrumb" on the iOS 27 Simulator).
+            let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+            let breadcrumb = springboard.buttons["breadcrumb"]
+            let legacyBreadcrumb = settings.statusBars.buttons["Sieve"]
+            if breadcrumb.waitForExistence(timeout: 3), breadcrumb.isHittable {
+                breadcrumb.tap()
+            } else if legacyBreadcrumb.exists, legacyBreadcrumb.isHittable {
+                legacyBreadcrumb.tap()
             } else {
+                XCTFail("Settings should offer the Return to Sieve breadcrumb")
                 app.activate()
             }
         } else {
