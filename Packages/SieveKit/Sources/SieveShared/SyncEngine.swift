@@ -1,0 +1,125 @@
+import Foundation
+
+public actor SyncEngine {
+    public enum Phase: Equatable, Sendable { case idle, downloading, building, reloading }
+
+    public struct Progress: Equatable, Sendable {
+        public var phase: Phase
+        public var completed: Int
+        public var total: Int
+    }
+
+    private let paths: SharedPaths
+    private let downloader: ListDownloading
+    private let compiler: FilterCompiling
+    private let reconciler: Reconciler
+    private let refreshInterval: TimeInterval
+    private let debounce: Duration
+    private let onProgress: @Sendable (Progress) -> Void
+
+    private var running = false
+    private var again = false
+    private var forceDownloadRequested = false
+    private var debounceTask: Task<Void, Never>?
+
+    /// The last build or publish failure, cleared when a pass publishes or skips the build.
+    public private(set) var lastBuildError: String?
+
+    public init(paths: SharedPaths = .current, downloader: ListDownloading, compiler: FilterCompiling,
+                reloader: SafariReloading, refreshInterval: TimeInterval = 24 * 60 * 60,
+                debounce: Duration = .seconds(1), retryDelay: Duration = .milliseconds(300),
+                onProgress: @escaping @Sendable (Progress) -> Void = { _ in }) {
+        self.paths = paths
+        self.downloader = downloader
+        self.compiler = compiler
+        self.reconciler = Reconciler(paths: paths, reloader: reloader, retryDelay: retryDelay)
+        self.refreshInterval = refreshInterval
+        self.debounce = debounce
+        self.onProgress = onProgress
+    }
+
+    /// Reconciles shared state, optionally refreshing all enabled lists first.
+    public func run(forceDownload: Bool = false) async {
+        forceDownloadRequested = forceDownloadRequested || forceDownload
+        if running {
+            again = true
+            return
+        }
+
+        running = true
+        defer {
+            running = false
+            onProgress(Progress(phase: .idle, completed: 0, total: 0))
+        }
+        repeat {
+            again = false
+            guard !Task.isCancelled, let settings = try? SettingsStore(paths: paths).load() else { return }
+            let updater = FilterUpdater(paths: paths)
+            let downloads = DownloadsStore(paths: paths)
+            let records = downloads.load()
+            let enabled = settings.lists.filter(\.enabled)
+            let cutoff = Date.now.addingTimeInterval(-refreshInterval)
+            // Due per list (missing text, never checked, or checked before the cutoff), so a list
+            // that keeps failing doesn't make every run fetch all the others again.
+            let force = forceDownloadRequested
+            forceDownloadRequested = false
+            let lists = enabled.filter { list in
+                force || !updater.hasCachedText(for: list) || (records[list.id]?.date.map { $0 < cutoff } ?? true)
+            }
+            if !lists.isEmpty {
+                onProgress(Progress(phase: .downloading, completed: 0, total: lists.count))
+                _ = await updater.download(lists, using: downloader)
+            }
+
+            guard !Task.isCancelled else { return }
+            let fingerprint = BuildInputs.fingerprint(settings: settings, downloads: downloads.load())
+            if fingerprint != BuildRecord.load(paths: paths)?.fingerprint {
+                onProgress(Progress(phase: .building, completed: 0, total: 0))
+                do {
+                    let build = Task.detached { [compiler] in try compiler.build(settings: settings) }
+                    let output = try await withTaskCancellationHandler {
+                        try await build.value
+                    } onCancel: {
+                        build.cancel()
+                    }
+                    guard !Task.isCancelled else { return }
+                    if again { continue }
+                    _ = try compiler.publish(output, fingerprint: fingerprint)
+                    lastBuildError = nil
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    lastBuildError = error.localizedDescription
+                }
+            } else {
+                lastBuildError = nil
+            }
+
+            guard !Task.isCancelled else { return }
+            await reconciler.reconcile(rollback: true, shouldStop: { [weak self] in
+                await self?.again ?? true
+            }, progress: { [onProgress] completed, total in
+                onProgress(Progress(phase: .reloading, completed: completed, total: total))
+            })
+        } while again && !Task.isCancelled
+    }
+
+    /// Runs after the configured interval without another scheduled edit.
+    public func scheduleRun() {
+        debounceTask?.cancel()
+        debounceTask = Task { [weak self, debounce] in
+            do {
+                try await Task.sleep(for: debounce)
+            } catch {
+                return
+            }
+            await self?.runAfterDebounce()
+        }
+    }
+
+    private func runAfterDebounce() async {
+        guard !Task.isCancelled else { return }
+        // Subsequent edits cancel pending sleeps, not a run that already started.
+        debounceTask = nil
+        await run()
+    }
+}
