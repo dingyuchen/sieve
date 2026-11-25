@@ -70,7 +70,7 @@ public struct FilterPipeline: Sendable {
         var cosmeticByShard: [BlockerShard: [CosmeticRule]] = [:]
         var exceptions = GlobalExceptions()
         var advanced: [AdvancedRule] = []
-        var advancedSeen = Set<String>()
+        var advancedSeen = Set<AdvancedRule>()
         var cosmeticDisabledHosts = Set<String>()
         var scriptsDisabledHosts = Set<String>()
 
@@ -99,8 +99,7 @@ public struct FilterPipeline: Sendable {
                     if rule.isException { exceptions.add(rule) } else { cosmeticByShard[source.shard, default: []].append(rule) }
                 case .advanced(let rule):
                     stats.advancedRules += 1
-                    let key = rule.matchKey + "\u{3}" + rule.domains.include.joined(separator: ",") + "\u{3}" + rule.domains.exclude.joined(separator: ",") + (rule.isException ? "@" : "")
-                    if advancedSeen.insert(key).inserted { advanced.append(rule) }
+                    if advancedSeen.insert(rule).inserted { advanced.append(rule) }
                 case .unsupported(let reason):
                     stats.unsupported += 1
                     stats.unsupportedReasons[reason, default: 0] += 1

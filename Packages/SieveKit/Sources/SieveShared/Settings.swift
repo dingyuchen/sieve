@@ -55,6 +55,7 @@ public struct ConversionSummary: Codable, Hashable, Sendable {
     public var advancedRuleCount: Int
     public var dnsDomainCount: Int
     public var unsupportedCount: Int
+    public var truncatedCount: Int?
     /// Shards whose file on disk Safari hasn't confirmed loading (e.g. blockers not running
     /// yet, or an interrupted update). Reloading the same file again may fix these.
     public var reloadErrors: [String: String]
@@ -65,12 +66,13 @@ public struct ConversionSummary: Codable, Hashable, Sendable {
     /// tell that reload outcomes were recorded while it ran.
     public var reloadRevision: Int?
     public init(date: Date, ruleCounts: [String: Int], advancedRuleCount: Int, dnsDomainCount: Int, unsupportedCount: Int,
-                reloadErrors: [String: String], rejectedRules: [String: String]? = nil) {
+                truncatedCount: Int? = nil, reloadErrors: [String: String], rejectedRules: [String: String]? = nil) {
         self.date = date
         self.ruleCounts = ruleCounts
         self.advancedRuleCount = advancedRuleCount
         self.dnsDomainCount = dnsDomainCount
         self.unsupportedCount = unsupportedCount
+        self.truncatedCount = truncatedCount
         self.reloadErrors = reloadErrors
         self.rejectedRules = rejectedRules
     }

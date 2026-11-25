@@ -47,6 +47,15 @@ final class AdvancedRuleIndexTests: XCTestCase {
 }
 
 final class FilterPipelineTests: XCTestCase {
+    func testReportsTruncationPerShard() throws {
+        let output = try FilterPipeline(converter: SafariConverter(maxRules: 1)).run(sources: [
+            FilterSource(id: "g", text: "||one.com^\n||two.com^\n||three.com^", shard: .general),
+            FilterSource(id: "p", text: "||four.com^\n||five.com^", shard: .privacy),
+        ])
+        XCTAssertEqual(output.shards[.general]?.truncated, 2)
+        XCTAssertEqual(output.shards[.privacy]?.truncated, 1)
+    }
+
     func testEndToEnd() throws {
         let general = """
         ! Title: test
@@ -57,7 +66,7 @@ final class FilterPipelineTests: XCTestCase {
         example.com##+js(aopr, adblock)
         @@||good.com^$document
         """
-        let privacy = "||pixel.com^\n@@||ads.com^$elemhide"
+        let privacy = "||pixel.com^\n@@||ads.com^$elemhide\nexample.com##+js(aopr, adblock)"
         let custom = "||mine.com^\nmine.com#%#console.log(1)"
         let output = try FilterPipeline().run(sources: [
             FilterSource(id: "g", text: general, shard: .general),

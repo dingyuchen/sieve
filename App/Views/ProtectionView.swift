@@ -161,6 +161,9 @@ struct ProtectionView: View {
                 }
                 LabeledContent("DNS domains", value: summary.dnsDomainCount.formatted())
                 LabeledContent("Unsupported (skipped)", value: summary.unsupportedCount.formatted())
+                if let count = summary.truncatedCount, count > 0 {
+                    LabeledContent("Over Safari's limit (skipped)", value: count.formatted())
+                }
                 LabeledContent("Last updated", value: summary.date.formatted(date: .abbreviated, time: .shortened))
             } else {
                 Text("Filters have not been downloaded yet.").foregroundStyle(.secondary)

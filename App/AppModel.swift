@@ -302,6 +302,7 @@ final class AppModel: ObservableObject {
             advancedRuleCount: result.advancedRuleCount,
             dnsDomainCount: result.dnsDomainCount,
             unsupportedCount: result.stats.unsupported,
+            truncatedCount: result.truncatedCount,
             reloadErrors: [:]
         )
         do {

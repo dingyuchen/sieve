@@ -15,6 +15,7 @@ public struct FilterUpdater: Sendable {
         public var ruleCounts: [BlockerShard: Int]
         public var advancedRuleCount: Int
         public var dnsDomainCount: Int
+        public var truncatedCount: Int
         public var dnsChanged: Bool
         public var stats: PipelineStats
     }
@@ -140,7 +141,9 @@ public struct FilterUpdater: Sendable {
 
         if let ownGeneration { try? finishConversion(ownGeneration) }
         return CompileResult(changedShards: changed, ruleCounts: counts, advancedRuleCount: output.advanced.rules.count,
-                             dnsDomainCount: dns.blockedCount, dnsChanged: dns.changed, stats: output.stats)
+                             dnsDomainCount: dns.blockedCount,
+                             truncatedCount: output.shards.values.reduce(0) { $0 + $1.truncated },
+                             dnsChanged: dns.changed, stats: output.stats)
     }
 
     /// Format of dns.bin's contents. Version 1 baked the user allowlist in, so removing a
