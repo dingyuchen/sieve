@@ -69,10 +69,15 @@ final class AppModel: ObservableObject {
                 self.progress = progress
             }
         }
+        // Another process's write (the Safari popup) is only shown here, never reconciled: the
+        // popup reconciles its own change, and reloading the same shards at the same moment
+        // would make both serves ambiguous. The app's own edits run via `persist`, and
+        // `becameActive` picks up anything left owed.
         settingsObservation = DarwinNotification.settingsChanged.observe { [weak self] in
             Task { @MainActor in
-                guard let self, self.reloadSettingsFromDisk() else { return }
-                await self.engine.run()
+                guard let self else { return }
+                self.reloadSettingsFromDisk()
+                await self.refreshFromDisk()
             }
         }
         websiteAccessObservation = DarwinNotification.safariWebsiteAccessChanged.observe { [weak self] in
