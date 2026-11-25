@@ -15,17 +15,31 @@ public struct Reconciler: Sendable {
         self.attempts = attempts
     }
 
+    private struct Owed {
+        var shard: BlockerShard
+        /// Nil if the shard file can't be read.
+        var shardHash: String?
+        var allowlistDigest: String
+    }
+
     /// Returns owed shards in shard order, or nil if settings are unreadable.
     public func owedShards() -> [BlockerShard]? {
+        owed()?.map(\.shard)
+    }
+
+    private func owed() -> [Owed]? {
         guard let settings = try? SettingsStore(paths: paths).load() else { return nil }
         let digest = Digest.allowlist(settings.allowlist)
         let states = SafariStateStore(paths: paths).load()
-        return BlockerShard.allCases.filter { shard in
+        return BlockerShard.allCases.compactMap { shard in
             do {
-                guard let hash = try Digest.sha256(fileAt: paths.shard(shard)) else { return false }
-                return states[shard]?.loadedShardHash != hash || states[shard]?.loadedAllowlistDigest != digest
+                guard let hash = try Digest.sha256(fileAt: paths.shard(shard)) else { return nil }
+                let state = states[shard]
+                if state?.loadedShardHash == hash && state?.loadedAllowlistDigest == digest { return nil }
+                if state?.rejectedShardHash == hash && state?.rejectedAllowlistDigest == digest { return nil }
+                return Owed(shard: shard, shardHash: hash, allowlistDigest: digest)
             } catch {
-                return true
+                return Owed(shard: shard, shardHash: nil, allowlistDigest: digest)
             }
         }
     }
@@ -33,9 +47,10 @@ public struct Reconciler: Sendable {
     /// Enable rollback only for callers that own the shard files.
     public func reconcile(rollback: Bool, shouldStop: @Sendable () async -> Bool = { false },
                           progress: (@Sendable (Int, Int) async -> Void)? = nil) async {
-        guard attempts > 0, !Task.isCancelled, let owed = owedShards() else { return }
+        guard attempts > 0, !Task.isCancelled, let owed = owed() else { return }
         let state = SafariStateStore(paths: paths)
-        for (completed, shard) in owed.enumerated() {
+        for (completed, item) in owed.enumerated() {
+            let shard = item.shard
             if Task.isCancelled { return }
             if await shouldStop() { return }
             await progress?(completed, owed.count)
@@ -45,7 +60,18 @@ public struct Reconciler: Sendable {
                 } catch {
                     if error is CancellationError { throw error }
                     try Task.checkCancellation()
-                    guard rollback, ReloadError.isRejection(error), restoreGood(shard) else { throw error }
+                    guard rollback, ReloadError.isRejection(error) else { throw error }
+                    guard restoreGood(shard) else {
+                        // Nothing to fall back to. The owner's shard can't change mid-pass, and an
+                        // allowlist edited since `owed()` only makes the shard owed again.
+                        if let hash = item.shardHash {
+                            try? state.update(shard) {
+                                $0.rejectedShardHash = hash
+                                $0.rejectedAllowlistDigest = item.allowlistDigest
+                            }
+                        }
+                        throw error
+                    }
                     try? state.update(shard) {
                         $0.rejected = "Safari rejected the new rules: \(error.localizedDescription)"
                         $0.lastError = nil

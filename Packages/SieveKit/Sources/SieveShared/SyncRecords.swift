@@ -88,13 +88,20 @@ public struct SafariShardState: Codable, Equatable, Sendable {
     public var loadedAllowlistDigest: String?
     public var lastError: String?
     public var rejected: String?
+    /// What Safari rejected with no other rules to fall back to. Rejection is deterministic,
+    /// so these aren't reloaded again until the shard or the allowlist changes.
+    public var rejectedShardHash: String?
+    public var rejectedAllowlistDigest: String?
 
     public init(loadedShardHash: String? = nil, loadedAllowlistDigest: String? = nil,
-                lastError: String? = nil, rejected: String? = nil) {
+                lastError: String? = nil, rejected: String? = nil,
+                rejectedShardHash: String? = nil, rejectedAllowlistDigest: String? = nil) {
         self.loadedShardHash = loadedShardHash
         self.loadedAllowlistDigest = loadedAllowlistDigest
         self.lastError = lastError
         self.rejected = rejected
+        self.rejectedShardHash = rejectedShardHash
+        self.rejectedAllowlistDigest = rejectedAllowlistDigest
     }
 }
 

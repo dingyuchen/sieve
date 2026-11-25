@@ -106,11 +106,42 @@ final class SyncEngineTests: XCTestCase {
     }
 
     func testRejectionWithoutGoodFileKeepsRules() async throws {
-        try await assertFailureKeepsRules(good: nil)
+        try await assertFailureKeepsRules(good: nil, recordsRejection: true)
     }
 
     func testRejectionWithIdenticalGoodFileKeepsRules() async throws {
-        try await assertFailureKeepsRules(good: newRules)
+        try await assertFailureKeepsRules(good: newRules, recordsRejection: true)
+    }
+
+    func testRecordedRejectionIsNotReloadedUntilShardOrAllowlistChanges() async throws {
+        let paths = try fixture()
+        try newRules.write(to: paths.shard(.general))
+        let rejection = NSError(domain: "WKErrorDomain", code: 6)
+        let reloader = ScriptedReloader(paths, [.fail(rejection)])
+        let reconciler = Reconciler(paths: paths, reloader: reloader)
+        await reconciler.reconcile(rollback: true)
+        await reconciler.reconcile(rollback: true)
+        var calls = await reloader.calls
+        XCTAssertEqual(calls, [.general], "the same rejected rules aren't reloaded again")
+        XCTAssertEqual(reconciler.owedShards(), [])
+        XCTAssertEqual(SafariStateStore(paths: paths).load()[.general]?.lastError, rejection.localizedDescription,
+                       "still shown")
+
+        let settings = SettingsStore(paths: paths)
+        try settings.update { $0.allowlist = ["other.example"] }
+        XCTAssertEqual(reconciler.owedShards(), [.general], "a new allowlist is worth a try")
+        try settings.update { $0.allowlist = ["allowed.example"] }
+        XCTAssertEqual(reconciler.owedShards(), [])
+
+        try oldRules.write(to: paths.shard(.general))
+        XCTAssertEqual(reconciler.owedShards(), [.general], "so is a new build")
+        await reconciler.reconcile(rollback: true)
+        calls = await reloader.calls
+        XCTAssertEqual(calls, [.general, .general])
+        XCTAssertEqual(reconciler.owedShards(), [])
+        let state = SafariStateStore(paths: paths).load()[.general]
+        XCTAssertEqual(state?.loadedShardHash, Digest.sha256(oldRules))
+        XCTAssertNil(state?.lastError)
     }
 
     func testRollbackDisabledKeepsRules() async throws {
@@ -121,7 +152,7 @@ final class SyncEngineTests: XCTestCase {
         try await assertFailureKeepsRules(good: oldRules, error: NSError(domain: "TestError", code: 1))
     }
 
-    private func assertFailureKeepsRules(good: Data?, rollback: Bool = true,
+    private func assertFailureKeepsRules(good: Data?, rollback: Bool = true, recordsRejection: Bool = false,
                                          error: NSError = NSError(domain: "WKErrorDomain", code: 6)) async throws {
         let paths = try fixture()
         try newRules.write(to: paths.shard(.general))
@@ -132,10 +163,13 @@ final class SyncEngineTests: XCTestCase {
         let calls = await reloader.calls
         XCTAssertEqual(calls, [.general])
         XCTAssertEqual(try Data(contentsOf: paths.shard(.general)), newRules)
-        XCTAssertEqual(reconciler.owedShards(), [.general])
+        XCTAssertEqual(reconciler.owedShards(), recordsRejection ? [] : [.general])
         let state = SafariStateStore(paths: paths).load()[.general]
         XCTAssertEqual(state?.lastError, error.localizedDescription)
         XCTAssertNil(state?.rejected)
+        XCTAssertNil(state?.loadedShardHash)
+        XCTAssertEqual(state?.rejectedShardHash, recordsRejection ? Digest.sha256(newRules) : nil)
+        XCTAssertEqual(state?.rejectedAllowlistDigest, recordsRejection ? Digest.allowlist(["allowed.example"]) : nil)
     }
 
     func testCancellationDuringReloadStopsWithoutRollback() async throws {
