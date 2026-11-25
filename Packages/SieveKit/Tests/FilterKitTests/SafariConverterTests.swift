@@ -101,7 +101,6 @@ final class SafariConverterTests: XCTestCase {
             case .ignorePreviousRules:
                 if r.trigger.urlFilter == ".*" { return "document" }
                 return r.trigger.resourceType == ["document"] ? "elemhide" : "exception"
-            default: return "?"
             }
         }
         XCTAssertEqual(kinds, ["block", "exception", "generic", "specific", "elemhide", "important", "document"])

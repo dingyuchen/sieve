@@ -18,7 +18,7 @@ public enum ContentBlockerMerger {
         let baseData: Data
         do {
             baseData = try Data(contentsOf: base, options: .alwaysMapped)
-        } catch where LoadLedger.isNoSuchFile(error) {
+        } catch where error.isNoSuchFile {
             baseData = Data("[]".utf8)
         }
         let extra = try ContentBlockerRule.allowlistRules(for: allowlist)

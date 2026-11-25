@@ -29,8 +29,6 @@ public struct ContentBlockerRule: Codable, Hashable, Sendable {
             case block
             case cssDisplayNone = "css-display-none"
             case ignorePreviousRules = "ignore-previous-rules"
-            case blockCookies = "block-cookies"
-            case makeHTTPS = "make-https"
         }
         public var type: Kind
         public var selector: String?

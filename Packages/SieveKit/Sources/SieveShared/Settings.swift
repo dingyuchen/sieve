@@ -169,19 +169,6 @@ public struct SieveSettings: Codable, Hashable, Sendable {
         return isAllowlisted(host)
     }
 
-    /// Adds or removes `host` (normalized, without `www.`) from the allowlist. Returns the new state.
-    @discardableResult
-    public mutating func toggleAllowlist(_ host: String) -> Bool {
-        let domain = Self.allowlistDomain(for: host)
-        if let i = allowlist.firstIndex(of: domain) {
-            allowlist.remove(at: i)
-            return false
-        }
-        allowlist.append(domain)
-        allowlist.sort()
-        return true
-    }
-
     public func isAllowlisted(_ host: String) -> Bool {
         let normalized = Domain.normalize(host)
         return allowlist.contains { Domain.host(normalized, isOrIsSubdomainOf: $0) }

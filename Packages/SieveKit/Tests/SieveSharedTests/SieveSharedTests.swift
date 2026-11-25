@@ -79,12 +79,12 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(loaded.lists.count, FilterCatalog.defaults.count, "new catalog lists are merged back in")
     }
 
-    func testAllowlistToggle() {
+    func testSetAllowlisted() {
         var settings = SieveSettings()
-        XCTAssertTrue(settings.toggleAllowlist("WWW.Example.com"))
+        XCTAssertTrue(settings.setAllowlisted("WWW.Example.com", true))
         XCTAssertEqual(settings.allowlist, ["example.com"])
         XCTAssertTrue(settings.isAllowlisted("shop.example.com"))
-        XCTAssertFalse(settings.toggleAllowlist("example.com"))
+        XCTAssertFalse(settings.setAllowlisted("example.com", false))
         XCTAssertTrue(settings.allowlist.isEmpty)
         // Setting a state is idempotent (a stale popup can't flip it the wrong way).
         XCTAssertTrue(settings.setAllowlisted("www.example.com", true))
@@ -247,8 +247,8 @@ final class SettingsTests: XCTestCase {
     func testAllowlistRevisionCountsEveryEdit() {
         var settings = SieveSettings()
         let start = settings.allowlistRevision
-        XCTAssertTrue(settings.toggleAllowlist("example.com"))
-        XCTAssertFalse(settings.toggleAllowlist("example.com"))
+        XCTAssertTrue(settings.setAllowlisted("example.com", true))
+        XCTAssertFalse(settings.setAllowlisted("example.com", false))
         XCTAssertEqual(settings.allowlist, [], "back where it started...")
         XCTAssertNotEqual(settings.allowlistRevision, start, "...but the edits are visible")
     }
@@ -507,7 +507,7 @@ final class SettingsTests: XCTestCase {
         let store = SettingsStore(paths: paths)
         try store.save(SieveSettings())
         let stale = store.load()  // e.g. the app's cached copy
-        try store.update { _ = $0.toggleAllowlist("example.com") }  // the popup adds a site
+        try store.update { _ = $0.setAllowlisted("example.com", true) }  // the popup adds a site
         let afterPopup = store.load().allowlistRevision
         try store.save(stale)  // the app saves its stale copy (which drops the site)
         let saved = store.load()
