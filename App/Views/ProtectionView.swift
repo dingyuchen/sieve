@@ -6,6 +6,8 @@ import UIKit
 
 struct ProtectionView: View {
     @EnvironmentObject private var model: AppModel
+    @State private var safariSettingsRequest: UUID?
+    @State private var showsSafariSettingsInstructions = false
 
     var body: some View {
         NavigationStack {
@@ -37,6 +39,27 @@ struct ProtectionView: View {
             .safeAreaInset(edge: .bottom) { UpdateStatusBar() }
             .animation(.default, value: model.progress)
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            // Once Sieve leaves the foreground, a late completion belongs to the previous visit.
+            safariSettingsRequest = nil
+            showsSafariSettingsInstructions = false
+        }
+        .task(id: safariSettingsRequest) {
+            guard let request = safariSettingsRequest else { return }
+            // SafariServices can leave the completion handler pending indefinitely.
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            finishOpeningSafariSettings(request, opened: false)
+        }
+        .alert("Safari Extension Settings", isPresented: $showsSafariSettingsInstructions) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            if #available(iOS 18, *) {
+                Text("Open Settings → Apps → Safari → Extensions to manage Sieve’s extensions.")
+            } else {
+                Text("Open Settings → Safari → Extensions to manage Sieve’s extensions.")
+            }
+        }
     }
 
     // MARK: Sections
@@ -61,7 +84,7 @@ struct ProtectionView: View {
                 }
             }
             if model.enabledBlockerCount < BlockerShard.allCases.count {
-                OpenSafariExtensionsButton(identifiers: BlockerShard.allCases
+                openSafariExtensionsButton(identifiers: BlockerShard.allCases
                     .filter { model.blockerEnabled[$0] != true }
                     .map(AppGroup.contentBlockerIdentifier))
             }
@@ -83,9 +106,21 @@ struct ProtectionView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            OpenSafariExtensionsButton(identifiers: [AppGroup.webExtensionIdentifier])
+            if !model.advancedProtectionConfigured {
+                openSafariExtensionsButton(identifiers: [AppGroup.webExtensionIdentifier])
+                    .accessibilityIdentifier("advanced-safari-extension-settings")
+            }
         } footer: {
-            Text("Enable \"Sieve Advanced\" in Settings → Apps → Safari → Extensions and allow it on all websites. It runs rules that content blockers cannot express, such as YouTube ad scriptlets. Use its toolbar button to turn Sieve off for a site.")
+            if model.advancedProtectionConfigured {
+                if #available(iOS 18, *) {
+                    Text("To review website access, go to Settings → Apps → Safari → Extensions.")
+                } else {
+                    Text("To review website access, go to Settings → Safari → Extensions.")
+                }
+                Text("Sieve Advanced runs rules such as YouTube ad scriptlets. Use the Safari toolbar to turn Sieve off for a site.")
+            } else {
+                Text("Enable \"Sieve Advanced\" in Settings → Apps → Safari → Extensions and allow it on all websites. It runs rules that content blockers cannot express, such as YouTube ad scriptlets. Use its toolbar button to turn Sieve off for a site.")
+            }
         }
     }
 
@@ -103,49 +138,37 @@ struct ProtectionView: View {
             }
         }
     }
-}
 
-/// Opens Settings at Safari's extension settings: straight to the extension's page when given
-/// one identifier, or the Extensions list with these highlighted. Before iOS 26.2, or if that
-/// fails, it opens Sieve's page in Settings, the closest place an app can link to.
-private struct OpenSafariExtensionsButton: View {
-    let identifiers: [String]
-    @Environment(\.openURL) private var openURL
-
-    var body: some View {
+    private func openSafariExtensionsButton(identifiers: [String]) -> some View {
         Button {
-            Task { await open() }
+            openSafariSettings(identifiers: identifiers)
         } label: {
-            Label("Open Safari Extension Settings", systemImage: "gear")
+            if #available(iOS 26.2, *) {
+                Label("Open Safari Extension Settings", systemImage: "gear")
+            } else {
+                Label("How to Open Safari Extension Settings", systemImage: "gear")
+            }
+        }
+        .disabled(safariSettingsRequest != nil)
+    }
+
+    private func openSafariSettings(identifiers: [String]) {
+        guard UIApplication.shared.applicationState == .active, safariSettingsRequest == nil else { return }
+        guard #available(iOS 26.2, *) else {
+            showsSafariSettingsInstructions = true
+            return
+        }
+        let request = UUID()
+        safariSettingsRequest = request
+        SFSafariSettings.openExtensionsSettings(forIdentifiers: identifiers) { error in
+            finishOpeningSafariSettings(request, opened: error == nil)
         }
     }
 
-    @MainActor
-    private func open() async {
-        if #available(iOS 26.2, *), await openSafariExtensionsSettings() { return }
-        // Settings may have opened even though the call failed or timed out; don't open it twice.
-        guard UIApplication.shared.applicationState == .active else { return }
-        if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
-    }
-
-    /// Whether Settings opened. The call can also never complete (seen on the iOS 26.3
-    /// Simulator), so give up after a few seconds rather than leave the button doing nothing.
-    @available(iOS 26.2, *)
-    @MainActor
-    private func openSafariExtensionsSettings() async -> Bool {
-        await withCheckedContinuation { continuation in
-            var finished = false
-            let finish: @MainActor (Bool) -> Void = { opened in
-                guard !finished else { return }
-                finished = true
-                continuation.resume(returning: opened)
-            }
-            SFSafariSettings.openExtensionsSettings(forIdentifiers: identifiers) { error in finish(error == nil) }
-            Task { @MainActor in
-                try? await Task.sleep(for: .seconds(3))
-                finish(false)
-            }
-        }
+    private func finishOpeningSafariSettings(_ request: UUID, opened: Bool) {
+        guard safariSettingsRequest == request else { return }
+        safariSettingsRequest = nil
+        if !opened, UIApplication.shared.applicationState == .active { showsSafariSettingsInstructions = true }
     }
 }
 

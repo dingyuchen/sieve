@@ -15,6 +15,24 @@ function native(message) {
   return browser.runtime.sendNativeMessage("application.id", message);
 }
 
+// Serialize permission reports so a revoked grant can't be overwritten by an older check.
+let websiteAccessReport = Promise.resolve();
+let nextWebsiteAccessCheck = 0;
+function reportWebsiteAccess() {
+  nextWebsiteAccessCheck = Date.now() + 60 * 60 * 1000;
+  websiteAccessReport = websiteAccessReport.then(async () => {
+    // Safari reports the granted all-hosts patterns through getAll().
+    const { origins = [] } = await browser.permissions.getAll();
+    const allWebsitesAllowed = origins.includes("<all_urls>") || origins.includes("*://*/*")
+      || (origins.includes("http://*/*") && origins.includes("https://*/*"));
+    await native({ action: "reportWebsiteAccess", allWebsitesAllowed });
+  }).catch(() => {});
+}
+
+browser.permissions?.onAdded?.addListener(reportWebsiteAccess);
+browser.permissions?.onRemoved?.addListener(reportWebsiteAccess);
+reportWebsiteAccess();
+
 function invalidate() {
   epoch++;
   replies.clear();
@@ -55,8 +73,10 @@ function getRules(host) {
 browser.runtime.onMessage.addListener((message) => {
   switch (message && message.action) {
     case "getRules":
+      if (Date.now() >= nextWebsiteAccessCheck) reportWebsiteAccess();
       return getRules(message.host).catch(() => ({}));
     case "getSiteStatus":
+      reportWebsiteAccess();
       return native({ action: "getSiteStatus", host: message.host });
     case "toggleSite":
       // Clear again once the toggle is saved: a frame may have fetched (and cached) the

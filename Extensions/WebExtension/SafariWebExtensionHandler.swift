@@ -9,6 +9,7 @@ import SieveShared
 ///   { action: "getRules", host }     → scriptlets / CSS / procedural rules for the page
 ///   { action: "getSiteStatus", host } → whether the site is allowlisted
 ///   { action: "toggleSite", host, allowlisted } → set the allowlist entry and reload blockers
+///   { action: "reportWebsiteAccess", allWebsitesAllowed } → share Safari's website grant
 final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
     /// The extension process is reused between messages; cache the parsed index.
     private static var cachedIndex: AdvancedRuleIndex?
@@ -25,6 +26,11 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
             let response: [String: Any]
             switch action {
             case "getRules": response = Self.rules(for: host)
+            case "reportWebsiteAccess":
+                if let value = message["allWebsitesAllowed"] as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID() {
+                    SafariWebsiteAccess.report(allWebsitesAllowed: value.boolValue)
+                }
+                response = [:]
             case "getSiteStatus":
                 // Unreadable settings must not read as "not allowlisted": the popup would offer
                 // the wrong action. Report an error and let it keep the toggle disabled.

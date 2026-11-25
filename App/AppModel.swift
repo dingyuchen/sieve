@@ -14,6 +14,7 @@ final class AppModel: ObservableObject {
     var isUpdating: Bool { activeOperations > 0 }
     @Published private(set) var progress: String?
     @Published private(set) var blockerEnabled: [BlockerShard: Bool] = [:]
+    @Published private(set) var advancedProtectionConfigured = false
     @Published private(set) var dnsStats = (queries: 0, blocked: 0)
     @Published private(set) var dnsError: String?
     @Published var lastError: String?
@@ -23,6 +24,9 @@ final class AppModel: ObservableObject {
     let tunnel = TunnelController()
     let ledger = LoadLedger()
     private var settingsObservation: DarwinNotification.Observation?
+    private var websiteAccessObservation: DarwinNotification.Observation?
+    private var advancedStatusRequest: UUID?
+    private var advancedExtensionEnabled: Bool?
 
     /// Settings couldn't be read (e.g. before the first unlock). Until they can, nothing is
     /// saved or converted, so the stored settings are never replaced by defaults.
@@ -55,6 +59,9 @@ final class AppModel: ObservableObject {
         // The web extension can change the allowlist; pick that up.
         settingsObservation = DarwinNotification.settingsChanged.observe { [weak self] in
             Task { @MainActor in self?.reloadSettingsFromDisk() }
+        }
+        websiteAccessObservation = DarwinNotification.safariWebsiteAccessChanged.observe { [weak self] in
+            Task { @MainActor in self?.refreshAdvancedProtectionStatus() }
         }
     }
 
@@ -163,6 +170,33 @@ final class AppModel: ObservableObject {
         blockerEnabled = states
         dnsStats = DNSStats.read()
         await tunnel.load()
+    }
+
+    private func refreshAdvancedProtectionStatus() {
+        let request = UUID()
+        advancedStatusRequest = request
+        let allowsAllWebsites = SafariWebsiteAccess.allowsAllWebsites
+        guard allowsAllWebsites else {
+            advancedProtectionConfigured = false
+            return
+        }
+        guard #available(iOS 26.2, *) else {
+            advancedProtectionConfigured = true
+            return
+        }
+        SFSafariExtensionManager.getStateOfExtension(withIdentifier: AppGroup.webExtensionIdentifier) { [weak self] state, _ in
+            Task { @MainActor in
+                guard let self, self.advancedStatusRequest == request else { return }
+                if let state { self.advancedExtensionEnabled = state.isEnabled }
+                self.advancedProtectionConfigured = self.advancedExtensionEnabled != false && SafariWebsiteAccess.allowsAllWebsites
+            }
+        }
+        // SafariServices can leave its reply pending in the simulator.
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            guard let self, self.advancedStatusRequest == request else { return }
+            self.advancedProtectionConfigured = self.advancedExtensionEnabled != false && SafariWebsiteAccess.allowsAllWebsites
+        }
     }
 
     // MARK: Update flow
@@ -404,6 +438,7 @@ final class AppModel: ObservableObject {
     /// again after the first unlock?), finish a first update that never completed, then
     /// reload whatever Safari still needs. If busy, it runs again once idle.
     func recover() async {
+        refreshAdvancedProtectionStatus()
         // Launch and activation often both ask; overlapping calls share one pass.
         if let recovery {
             await recovery.value

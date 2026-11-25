@@ -28,16 +28,8 @@ final class SieveFlowTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["0 of 5 enabled"].exists, "Blockers should start disabled")
 
         // The Safari section links to Safari's extension settings.
-        let openExtensionSettings = app.buttons.matching(identifier: "Open Safari Extension Settings")
-        waitFor(openExtensionSettings.firstMatch).tap()
-        let settings = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
-        // The Simulator's Settings can't show the Safari Extensions page itself, so only check
-        // that Settings comes forward (via the fallback on the iOS 26.3 Simulator).
-        XCTAssertTrue(settings.wait(for: .runningForeground, timeout: 10), "Settings should open")
-        pause(2.5)
-        attachScreenshot("Safari extension settings opened from Sieve")
-        app.activate()
-        waitFor(app.navigationBars["Sieve"])
+        openAndReturnFromSafariExtensionSettings(recording: true)
+        openAndReturnFromSafariExtensionSettings()
         pause()
         app.swipeUp(); pause(0.8); app.swipeUp(); pause(2)
         XCTAssertGreaterThan(sieve.ruleCount("Ads") ?? 0, 1000, "Ads shard should have rules")
@@ -54,6 +46,13 @@ final class SieveFlowTests: XCTestCase {
 
         // Turn everything on from Safari's page menu → Manage Extensions.
         safari.enableAllExtensions(self)
+        app.activate()
+        waitUntil(timeout: 10, "The advanced settings button should remain before granting website access") {
+            app.buttons["advanced-safari-extension-settings"].exists && safariExtensionSettingsButtons.count == 1
+        }
+        attachScreenshot("Advanced settings button before granting access")
+        pause()
+        safari.app.activate()
         pause()
         safari.openSievePopup(self)  // grants Sieve Advanced access to every website
         waitFor(safari.popupButton)
@@ -70,10 +69,11 @@ final class SieveFlowTests: XCTestCase {
         // Back in Sieve: every blocker reports enabled.
         app.activate()
         waitUntil(timeout: 10, "Protection should show 5 of 5 enabled") { app.staticTexts["5 of 5 enabled"].exists }
-        // Only Sieve Advanced's settings link remains once every blocker is on.
-        XCTAssertEqual(app.buttons.matching(identifier: "Open Safari Extension Settings").count, 1,
-                       "The blockers' settings link should hide once all are enabled")
-        pause(1.5)
+        waitUntil(timeout: 10, "Both settings buttons should hide after setup") {
+            safariExtensionSettingsButtons.count == 0
+        }
+        attachScreenshot("Advanced settings button hidden after granting access")
+        pause(2.5)
 
         if !protectedRightAway {
             // Diagnostic only: the test has already failed above (protection must work as soon
@@ -404,4 +404,40 @@ final class SieveFlowTests: XCTestCase {
         }
     }
     #endif
+
+    private var safariExtensionSettingsButtons: XCUIElementQuery {
+        sieve.app.buttons.matching(NSPredicate(format: "label ENDSWITH %@", "Open Safari Extension Settings"))
+    }
+
+    private func openAndReturnFromSafariExtensionSettings(recording: Bool = false) {
+        let app = sieve.app
+        let settings = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
+        let instructions = app.alerts["Safari Extension Settings"]
+        let extensionPage = settings.navigationBars.matching(
+            NSPredicate(format: "identifier == %@ OR identifier BEGINSWITH %@", "Extensions", "Sieve ")
+        ).firstMatch
+
+        let button = waitFor(safariExtensionSettingsButtons.firstMatch)
+        guard waitUntil(timeout: 5, "The settings button should be ready for another tap", { button.isEnabled }) else {
+            return
+        }
+        button.tap()
+        guard waitUntil(timeout: 10, "Expected Safari Extensions or manual instructions", {
+            if settings.state == .runningForeground { return extensionPage.exists }
+            return instructions.exists
+        }) else { return }
+
+        if recording { attachScreenshot("Safari extension settings from Sieve") }
+        if settings.state == .runningForeground {
+            let returnToSieve = settings.statusBars.buttons["Sieve"]
+            if returnToSieve.isHittable {
+                returnToSieve.tap()
+            } else {
+                app.activate()
+            }
+        } else {
+            instructions.buttons["OK"].tap()
+        }
+        waitFor(app.navigationBars["Sieve"])
+    }
 }
