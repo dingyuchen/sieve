@@ -147,21 +147,25 @@ final class BuildTests: XCTestCase {
     func testDownloadIsDue() {
         let now = Date.now
         func due(_ record: DownloadRecord?, hasText: Bool = true) -> Bool {
-            DownloadRecord.isDue(record, hasText: hasText, now: now, refreshInterval: 24 * 3600, retryInterval: 3600)
+            DownloadRecord.isDue(record, hasText: hasText, now: now, refreshInterval: 24 * 3600, retryInterval: 3600,
+                                 missingTextRetryInterval: 60)
         }
         XCTAssertTrue(due(nil, hasText: false), "never checked")
         XCTAssertTrue(due(DownloadRecord()), "never checked")
-        let recent = now.addingTimeInterval(-60)
+        let recent = now.addingTimeInterval(-30)
+        let minutesAgo = now.addingTimeInterval(-2 * 60)
         let hoursAgo = now.addingTimeInterval(-2 * 3600)
         let daysAgo = now.addingTimeInterval(-2 * 24 * 3600)
         XCTAssertFalse(due(DownloadRecord(date: hoursAgo, lastAttempt: hoursAgo)))
         XCTAssertTrue(due(DownloadRecord(date: daysAgo, lastAttempt: daysAgo)))
         XCTAssertTrue(due(DownloadRecord(date: hoursAgo, lastAttempt: hoursAgo), hasText: false))
         XCTAssertFalse(due(DownloadRecord(date: hoursAgo), hasText: true), "records written before lastAttempt")
-        // Failures wait the retry interval, with or without text, and whatever `date` says.
+        // Failures wait the retry interval whatever `date` says, or the short one with no text.
         XCTAssertFalse(due(DownloadRecord(date: daysAgo, lastAttempt: recent, lastError: "offline")))
-        XCTAssertFalse(due(DownloadRecord(lastAttempt: recent, lastError: "offline"), hasText: false))
+        XCTAssertFalse(due(DownloadRecord(date: daysAgo, lastAttempt: minutesAgo, lastError: "offline")))
         XCTAssertTrue(due(DownloadRecord(date: daysAgo, lastAttempt: hoursAgo, lastError: "offline")))
+        XCTAssertFalse(due(DownloadRecord(lastAttempt: recent, lastError: "offline"), hasText: false))
+        XCTAssertTrue(due(DownloadRecord(lastAttempt: minutesAgo, lastError: "offline"), hasText: false))
     }
 
     func testServedCounterAndShardState() throws {

@@ -23,6 +23,7 @@ public actor SyncEngine {
     private let reconciler: Reconciler
     private let refreshInterval: TimeInterval
     private let retryInterval: TimeInterval
+    private let missingTextRetryInterval: TimeInterval
     private let debounce: Duration
     private let onProgress: @Sendable (Progress) -> Void
 
@@ -36,7 +37,7 @@ public actor SyncEngine {
 
     public init(paths: SharedPaths = .current, downloader: ListDownloading, compiler: FilterCompiling,
                 reloader: SafariReloading, refreshInterval: TimeInterval = 24 * 60 * 60,
-                retryInterval: TimeInterval = 60 * 60,
+                retryInterval: TimeInterval = 60 * 60, missingTextRetryInterval: TimeInterval = 60,
                 debounce: Duration = .seconds(1), retryDelay: Duration = .milliseconds(300),
                 onProgress: @escaping @Sendable (Progress) -> Void = { _ in }) {
         self.paths = paths
@@ -45,6 +46,7 @@ public actor SyncEngine {
         self.reconciler = Reconciler(paths: paths, reloader: reloader, retryDelay: retryDelay)
         self.refreshInterval = refreshInterval
         self.retryInterval = retryInterval
+        self.missingTextRetryInterval = missingTextRetryInterval
         self.debounce = debounce
         self.onProgress = onProgress
     }
@@ -91,7 +93,8 @@ public actor SyncEngine {
             forceDownloadRequested = false
             let lists = enabled.filter { list in
                 force || DownloadRecord.isDue(records[list.id], hasText: updater.hasCachedText(for: list),
-                                              refreshInterval: refreshInterval, retryInterval: retryInterval)
+                                              refreshInterval: refreshInterval, retryInterval: retryInterval,
+                                              missingTextRetryInterval: missingTextRetryInterval)
             }
             if !lists.isEmpty {
                 onProgress(Progress(phase: .downloading, completed: 0, total: lists.count))

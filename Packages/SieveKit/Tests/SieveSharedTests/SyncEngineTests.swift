@@ -280,23 +280,45 @@ final class SyncEngineTests: XCTestCase {
         try SettingsStore(paths: paths).update { $0.lists.append(list) }
         let data = Data("||ads.example^".utf8)
         let downloader = ScriptedDownloader([list.id: [.failed("timed out"), .failed("timed out"),
-                                                       .downloaded(data, etag: nil, lastModified: nil)]])
+                                                       .downloaded(data, etag: nil, lastModified: nil),
+                                                       .failed("timed out"), .notModified]])
         let engine = SyncEngine(paths: paths, downloader: downloader, compiler: TrackingCompiler(paths),
                                 reloader: ScriptedReloader(paths))
+        let store = DownloadsStore(paths: paths)
+        func attempted(_ interval: TimeInterval) throws {
+            try store.update { $0[list.id]?.lastAttempt = .now.addingTimeInterval(-interval) }
+        }
         await engine.run()
         await engine.run()
         var requests = await downloader.calls
         XCTAssertEqual(requests.count, 1, "a failed list isn't fetched again on the next run")
 
-        try DownloadsStore(paths: paths).update { $0[list.id]?.lastAttempt = .now.addingTimeInterval(-2 * 3600) }
+        try attempted(2 * 60)
         await engine.run()
         requests = await downloader.calls
-        XCTAssertEqual(requests.count, 2, "retried once the retry interval passed")
+        XCTAssertEqual(requests.count, 2, "a list with no text is retried after a minute")
 
         await engine.run(forceDownload: true)
         requests = await downloader.calls
         XCTAssertEqual(requests.count, 3, "a forced download ignores the retry interval")
-        let record = DownloadsStore(paths: paths).load()[list.id]
+        var record = store.load()[list.id]
+        XCTAssertNil(record?.lastError)
+        XCTAssertEqual(record?.sha256, Digest.sha256(data))
+
+        try store.update { $0[list.id]?.date = .distantPast }
+        try attempted(2 * 24 * 3600)
+        await engine.run()
+        try attempted(2 * 60)
+        await engine.run()
+        requests = await downloader.calls
+        XCTAssertEqual(requests.count, 4, "a list with text waits the full retry interval after a failure")
+        XCTAssertNotNil(store.load()[list.id]?.lastError)
+
+        try attempted(2 * 3600)
+        await engine.run()
+        requests = await downloader.calls
+        XCTAssertEqual(requests.count, 5, "retried once the retry interval passed")
+        record = store.load()[list.id]
         XCTAssertNil(record?.lastError)
         XCTAssertEqual(record?.sha256, Digest.sha256(data))
     }

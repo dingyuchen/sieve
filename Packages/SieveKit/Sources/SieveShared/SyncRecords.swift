@@ -41,12 +41,18 @@ public struct DownloadRecord: Codable, Equatable, Sendable {
     }
 
     /// Whether a list should be checked again: never checked, last failed before `retryInterval`
-    /// ago, or last succeeded before `refreshInterval` ago (or its text is missing). A failure
-    /// waits too, or a list server that hangs would delay every run, including each edit's build.
+    /// ago (`missingTextRetryInterval` if it has no text yet), or last succeeded before
+    /// `refreshInterval` ago (or its text is missing). A failure waits too, or a list server that
+    /// hangs would delay every run, including each edit's build; a list with no text waits less,
+    /// so a first launch or a newly enabled list that was offline doesn't go without rules for long.
     public static func isDue(_ record: DownloadRecord?, hasText: Bool, now: Date = .now,
-                             refreshInterval: TimeInterval, retryInterval: TimeInterval) -> Bool {
+                             refreshInterval: TimeInterval, retryInterval: TimeInterval,
+                             missingTextRetryInterval: TimeInterval) -> Bool {
         guard let record, let attempt = record.lastAttempt ?? record.date else { return true }
-        if record.lastError != nil { return attempt < now.addingTimeInterval(-min(retryInterval, refreshInterval)) }
+        if record.lastError != nil {
+            let wait = hasText ? retryInterval : missingTextRetryInterval
+            return attempt < now.addingTimeInterval(-min(wait, refreshInterval))
+        }
         return !hasText || attempt < now.addingTimeInterval(-refreshInterval)
     }
 }
