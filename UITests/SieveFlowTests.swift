@@ -328,11 +328,19 @@ final class SieveFlowTests: XCTestCase {
         waitFor(app.navigationBars["Sieve"])
         pause()
 
-        // Manual update from the toolbar re-downloads every list.
+        // Manual update from the toolbar re-downloads every list. With nothing new to convert
+        // or reload it can finish in about a second, before the status capsule is seen, so
+        // check that the lists were just checked instead.
         app.navigationBars["Sieve"].buttons["Update filters"].tap()
-        waitFor(sieve.busy.firstMatch, timeout: 10, "Update filters did not start an update")
         sieve.waitForUpdateToFinish(self)
+        sieve.tab("Filters")
+        let base = app.switches.matching(NSPredicate(format: "label BEGINSWITH 'AdGuard Base,'")).firstMatch
+        waitFor(base)
+        XCTAssertTrue(base.label.contains("Updated now") || base.label.contains("second"),
+                      "Update filters did not check the lists, AdGuard Base shows: \(base.label)")
         pause(1.5)
+        sieve.tab("Protection")
+        waitFor(app.navigationBars["Sieve"])
 
         let dns = app.switches.matching(NSPredicate(format: "label BEGINSWITH 'DNS protection'")).firstMatch
         app.swipeUp(); pause()
