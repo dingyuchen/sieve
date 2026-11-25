@@ -24,16 +24,30 @@ public struct DownloadRecord: Codable, Equatable, Sendable {
     public var sha256: String?
     public var etag: String?
     public var lastModified: String?
+    /// The last successful check (downloaded or not modified).
     public var date: Date?
+    /// The last check, successful or not.
+    public var lastAttempt: Date?
     public var lastError: String?
 
     public init(sha256: String? = nil, etag: String? = nil, lastModified: String? = nil,
-                date: Date? = nil, lastError: String? = nil) {
+                date: Date? = nil, lastAttempt: Date? = nil, lastError: String? = nil) {
         self.sha256 = sha256
         self.etag = etag
         self.lastModified = lastModified
         self.date = date
+        self.lastAttempt = lastAttempt
         self.lastError = lastError
+    }
+
+    /// Whether a list should be checked again: never checked, last failed before `retryInterval`
+    /// ago, or last succeeded before `refreshInterval` ago (or its text is missing). A failure
+    /// waits too, or a list server that hangs would delay every run, including each edit's build.
+    public static func isDue(_ record: DownloadRecord?, hasText: Bool, now: Date = .now,
+                             refreshInterval: TimeInterval, retryInterval: TimeInterval) -> Bool {
+        guard let record, let attempt = record.lastAttempt ?? record.date else { return true }
+        if record.lastError != nil { return attempt < now.addingTimeInterval(-min(retryInterval, refreshInterval)) }
+        return !hasText || attempt < now.addingTimeInterval(-refreshInterval)
     }
 }
 

@@ -239,6 +239,34 @@ final class SyncEngineTests: XCTestCase {
         XCTAssertEqual(requests.map { $0.previous?.etag }, [nil, "first", "first"])
     }
 
+    func testFailedDownloadWaitsForRetryUnlessForced() async throws {
+        let paths = try fixture()
+        let list = FilterListConfig(id: "test", name: "Test", url: URL(string: "https://example.com/list")!,
+                                    target: .contentBlocker(.general), enabled: true)
+        try SettingsStore(paths: paths).update { $0.lists.append(list) }
+        let data = Data("||ads.example^".utf8)
+        let downloader = ScriptedDownloader([list.id: [.failed("timed out"), .failed("timed out"),
+                                                       .downloaded(data, etag: nil, lastModified: nil)]])
+        let engine = SyncEngine(paths: paths, downloader: downloader, compiler: TrackingCompiler(paths),
+                                reloader: ScriptedReloader(paths))
+        await engine.run()
+        await engine.run()
+        var requests = await downloader.calls
+        XCTAssertEqual(requests.count, 1, "a failed list isn't fetched again on the next run")
+
+        try DownloadsStore(paths: paths).update { $0[list.id]?.lastAttempt = .now.addingTimeInterval(-2 * 3600) }
+        await engine.run()
+        requests = await downloader.calls
+        XCTAssertEqual(requests.count, 2, "retried once the retry interval passed")
+
+        await engine.run(forceDownload: true)
+        requests = await downloader.calls
+        XCTAssertEqual(requests.count, 3, "a forced download ignores the retry interval")
+        let record = DownloadsStore(paths: paths).load()[list.id]
+        XCTAssertNil(record?.lastError)
+        XCTAssertEqual(record?.sha256, Digest.sha256(data))
+    }
+
     func testDamagedSettingsPreventAnyWork() async throws {
         let paths = try fixture()
         try newRules.write(to: paths.shard(.general))

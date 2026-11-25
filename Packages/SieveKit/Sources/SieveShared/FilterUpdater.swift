@@ -108,8 +108,9 @@ public struct FilterUpdater: FilterCompiling {
                     case .downloaded(let data, let etag, let lastModified):
                         do {
                             try data.write(to: paths.listText(id: list.id), options: .atomic)
+                            let now = Date.now
                             let record = DownloadRecord(sha256: Digest.sha256(data), etag: etag,
-                                                        lastModified: lastModified, date: .now)
+                                                        lastModified: lastModified, date: now, lastAttempt: now)
                             return (list.id, .downloaded(record))
                         } catch {
                             return (list.id, .failed(error.localizedDescription))
@@ -128,6 +129,7 @@ public struct FilterUpdater: FilterCompiling {
 
         var errors: [String: String?] = [:]
         do {
+            let now = Date.now
             try store.update { records in
                 for (id, result) in results {
                     switch result {
@@ -135,11 +137,13 @@ public struct FilterUpdater: FilterCompiling {
                         records[id] = record
                         errors[id] = .some(nil)
                     case .notModified:
-                        records[id, default: DownloadRecord()].date = .now
+                        records[id, default: DownloadRecord()].date = now
+                        records[id]?.lastAttempt = now
                         records[id]?.lastError = nil
                         errors[id] = .some(nil)
                     case .failed(let error):
                         records[id, default: DownloadRecord()].lastError = error
+                        records[id]?.lastAttempt = now
                         errors[id] = error
                     }
                 }

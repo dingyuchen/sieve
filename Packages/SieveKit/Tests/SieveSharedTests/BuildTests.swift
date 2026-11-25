@@ -118,13 +118,17 @@ final class BuildTests: XCTestCase {
         XCTAssertEqual(first.etag, "new")
         XCTAssertEqual(first.lastModified, "Wed, 21 Oct 2015 07:28:00 GMT")
         XCTAssertNotNil(first.date)
+        XCTAssertEqual(first.lastAttempt, first.date)
         XCTAssertNil(first.lastError)
 
         let failed = await updater.download([list], using: FakeDownloader(previous: first, result: .failed("offline")))
         XCTAssertEqual(failed, [list.id: "offline"])
         var failedRecord = first
         failedRecord.lastError = "offline"
-        XCTAssertEqual(store.load()[list.id], failedRecord)
+        let failedAttempt = try XCTUnwrap(store.load()[list.id]?.lastAttempt)
+        XCTAssertGreaterThan(failedAttempt, try XCTUnwrap(first.date), "a failure records the attempt")
+        failedRecord.lastAttempt = failedAttempt
+        XCTAssertEqual(store.load()[list.id], failedRecord, "but not a successful check")
         XCTAssertEqual(try Data(contentsOf: paths.listText(id: list.id)), data)
 
         failedRecord.date = .distantPast
@@ -133,10 +137,31 @@ final class BuildTests: XCTestCase {
         XCTAssertEqual(unchanged, [list.id: nil])
         let checked = try XCTUnwrap(store.load()[list.id])
         XCTAssertGreaterThan(try XCTUnwrap(checked.date), .distantPast)
+        XCTAssertEqual(checked.lastAttempt, checked.date)
         XCTAssertEqual(checked.sha256, first.sha256)
         XCTAssertEqual(checked.etag, first.etag)
         XCTAssertNil(checked.lastError)
         XCTAssertEqual(try Data(contentsOf: paths.listText(id: list.id)), data)
+    }
+
+    func testDownloadIsDue() {
+        let now = Date.now
+        func due(_ record: DownloadRecord?, hasText: Bool = true) -> Bool {
+            DownloadRecord.isDue(record, hasText: hasText, now: now, refreshInterval: 24 * 3600, retryInterval: 3600)
+        }
+        XCTAssertTrue(due(nil, hasText: false), "never checked")
+        XCTAssertTrue(due(DownloadRecord()), "never checked")
+        let recent = now.addingTimeInterval(-60)
+        let hoursAgo = now.addingTimeInterval(-2 * 3600)
+        let daysAgo = now.addingTimeInterval(-2 * 24 * 3600)
+        XCTAssertFalse(due(DownloadRecord(date: hoursAgo, lastAttempt: hoursAgo)))
+        XCTAssertTrue(due(DownloadRecord(date: daysAgo, lastAttempt: daysAgo)))
+        XCTAssertTrue(due(DownloadRecord(date: hoursAgo, lastAttempt: hoursAgo), hasText: false))
+        XCTAssertFalse(due(DownloadRecord(date: hoursAgo), hasText: true), "records written before lastAttempt")
+        // Failures wait the retry interval, with or without text, and whatever `date` says.
+        XCTAssertFalse(due(DownloadRecord(date: daysAgo, lastAttempt: recent, lastError: "offline")))
+        XCTAssertFalse(due(DownloadRecord(lastAttempt: recent, lastError: "offline"), hasText: false))
+        XCTAssertTrue(due(DownloadRecord(date: daysAgo, lastAttempt: hoursAgo, lastError: "offline")))
     }
 
     func testServedCounterAndShardState() throws {
