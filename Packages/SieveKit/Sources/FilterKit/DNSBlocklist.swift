@@ -90,7 +90,6 @@ public struct DNSBlocklistBuilder: Sendable {
         var line = raw.trimmingWhitespace()[...].utf8
         func starts(with prefix: String) -> Bool { line.starts(with: prefix.utf8) }
         if line.isEmpty || starts(with: "!") || starts(with: "#") || starts(with: "[") { return }
-        if let hash = line.firstIndex(of: UInt8(ascii: "#")) { line = line[..<hash] }  // inline hosts comments
 
         var isException = false
         if starts(with: "@@") { isException = true; line = line.dropFirst(2) }
@@ -113,6 +112,9 @@ public struct DNSBlocklistBuilder: Sendable {
         }
         if isException { skipped += 1; return }
 
+        // Hosts file or plain domain list. Only these have inline `#` comments; in an adblock
+        // rule above, `#` is part of the URL pattern.
+        if let hash = line.firstIndex(of: UInt8(ascii: "#")) { line = line[..<hash] }
         let parts = line.split(whereSeparator: { $0 == UInt8(ascii: " ") || $0 == UInt8(ascii: "\t") }).map { String(Substring($0)) }
         if parts.count >= 2, Self.hostsSinks.contains(parts[0]) {
             for host in parts.dropFirst() { insert(host, exception: false) }
