@@ -172,7 +172,7 @@ public struct FilterPipeline: Sendable {
                 chunk.stats.badfiltered += 1
                 return
             }
-            switch parser.parse(line) {
+            switch parser.parse(trimmed: line) {
             case .network(let rule):
                 chunk.stats.networkRules += 1
                 if rule.isException {

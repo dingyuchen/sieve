@@ -59,10 +59,16 @@ test(":min-text-length, and an invalid threshold skips the whole rule", async ()
   const P = w.SieveProcedural;
   assert.deepEqual(ids(P.execute(P.parse("article:min-text-length(15)"))), ["a1"]);
   assert.deepEqual(ids(P.execute(P.parse("article:min-text-length(0)"))), ["a1", "a2"]);
-  assert.throws(() => P.execute(P.parse("article:min-text-length(abc)")));
-  assert.throws(() => P.execute(P.parse("article:min-text-length(\u0301 5)")));
-  // Inside :if-not, an invalid threshold must not turn into "matches everything".
-  P.run(["article:if-not(:min-text-length(abc)):remove()", "article:if-not(:min-text-length(\u03011))"]);
+  assert.throws(() => P.parse("article:min-text-length(abc)"));
+  assert.throws(() => P.parse("article:min-text-length(\u0301 5)"));
+  assert.throws(() => P.parse("article:if-not(.label:has(p:min-text-length(x)))"));
+  // Inside :if-not, an invalid threshold must not turn into "matches everything", even when
+  // an earlier step matches nothing and the threshold is never reached.
+  P.run([
+    "article:if-not(:min-text-length(abc)):remove()",
+    "article:if-not(:min-text-length(\u03011))",
+    "article:if-not(.missing:has-text(x):min-text-length(\u03015)):remove()",
+  ]);
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(w.document.querySelectorAll("article").length, 2);
   assert.equal(w.document.querySelector("[data-sieve-hidden]"), null);

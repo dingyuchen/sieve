@@ -10,6 +10,8 @@ const SieveProcedural = (() => {
     "matches-css-before", "matches-css-after", "min-text-length", "remove", "matches-attr",
     "matches-path", "has", "-abp-has", "if", "if-not", "matches-media", "watch-attr",
   ]);
+  // Operators whose argument is itself a procedural selector.
+  const NESTED = new Set(["has", "-abp-has", "if", "if-not"]);
   const escapeRegex = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const proceduralOperators = [...OPERATORS].filter((op) => op !== "has").map(escapeRegex);
   const proceduralOperatorPattern = new RegExp(":(?:" + proceduralOperators.join("|") + ")\\(");
@@ -26,7 +28,9 @@ const SieveProcedural = (() => {
     return proceduralOperatorPattern.test(text);
   }
 
-  // Splits a selector into a CSS prefix followed by operator / CSS steps.
+  // Splits a selector into a CSS prefix followed by operator / CSS steps. Nested selectors
+  // are parsed too. Throws if an argument is invalid, so the caller skips the whole rule:
+  // skipping only a step could turn a surrounding :if-not() into "matches everything".
   function parse(selector) {
     const steps = [];
     let prefix = null;
@@ -71,7 +75,10 @@ const SieveProcedural = (() => {
             buf += ":has(" + arg + ")";
           } else {
             flush();
-            steps.push({ op: m[1], arg });
+            if (m[1] === "min-text-length" && !/^\s*\d+\s*$/.test(arg)) {
+              throw new Error("invalid :min-text-length threshold");
+            }
+            steps.push({ op: m[1], arg, sub: NESTED.has(m[1]) ? parse(arg) : undefined });
           }
           i = j + 1;
           continue;
@@ -123,10 +130,7 @@ const SieveProcedural = (() => {
         return allElements(nodes, root).filter((el) => re.test(el.textContent || ""));
       }
       case "min-text-length": {
-        // A threshold that isn't a whole number makes the whole rule invalid: matching
-        // nothing here would make a surrounding :if-not() match everything.
-        if (!/^\s*\d+\s*$/.test(arg)) throw new Error("invalid :min-text-length threshold");
-        const n = Number(arg);
+        const n = Number(arg);  // a whole number: parse() rejects anything else
         return allElements(nodes, root).filter((el) => (el.textContent || "").length >= n);
       }
       case "upward":
@@ -181,12 +185,12 @@ const SieveProcedural = (() => {
       case "has":
       case "-abp-has":
       case "if": {
-        const sub = parse(arg);
+        const sub = step.sub;
         if (!sub) return [];
         return allElements(nodes, root).filter((el) => execute(sub, el).length > 0);
       }
       case "if-not": {
-        const sub = parse(arg);
+        const sub = step.sub;
         if (!sub) return [];
         return allElements(nodes, root).filter((el) => execute(sub, el).length === 0);
       }

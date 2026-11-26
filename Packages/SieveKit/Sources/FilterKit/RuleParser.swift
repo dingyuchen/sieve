@@ -8,7 +8,11 @@ public struct RuleParser: Sendable {
     public init(trusted: Bool = false) { self.trusted = trusted }
 
     public func parse(_ rawLine: String) -> ParsedRule {
-        let line = rawLine.trimmingWhitespace()
+        parse(trimmed: rawLine.trimmingWhitespace())
+    }
+
+    /// `parse(_:)` for a line already trimmed of whitespace.
+    func parse(trimmed line: String) -> ParsedRule {
         guard let first = line.utf8.first, first != UInt8(ascii: "!"), first != UInt8(ascii: "[") else { return .ignored }
         if first == UInt8(ascii: "#") && Self.cosmeticMarker(in: line, at: line.startIndex) == nil {
             return .ignored  // hosts-file style comment

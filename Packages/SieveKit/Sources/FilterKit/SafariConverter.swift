@@ -194,8 +194,11 @@ public struct SafariConverter: Sendable {
         }
     }
 
-    /// Every name `safariTypes(for:)` returns, sorted.
-    private static let sortedSafariTypes = Set(ResourceType.allCases.flatMap(safariTypes)).sorted()
+    /// Each name `safariTypes(for:)` returns, in sorted order, with the types that map to it.
+    private static let safariTypeNames: [(name: String, types: Set<ResourceType>)] =
+        Set(ResourceType.allCases.flatMap(safariTypes)).sorted().map { name in
+            (name, Set(ResourceType.allCases.filter { safariTypes(for: $0).contains(name) }))
+        }
 
     private func applyResourceTypes(_ rule: NetworkRule, to trigger: inout ContentBlockerRule.Trigger) -> Bool {
         var types = rule.resourceTypes
@@ -203,13 +206,9 @@ public struct SafariConverter: Sendable {
             types = Set(ResourceType.allCases).subtracting([.popup, .document]).subtracting(rule.excludedResourceTypes)
         }
         if types.isEmpty { return true }
-        // Safari's names in sorted order, without building and sorting a set per rule.
-        var mask = 0
-        for type in types {
-            for name in Self.safariTypes(for: type) { mask |= 1 << Self.sortedSafariTypes.firstIndex(of: name)! }
-        }
-        if mask == 0 { return false }
-        trigger.resourceType = Self.sortedSafariTypes.indices.filter { mask & (1 << $0) != 0 }.map { Self.sortedSafariTypes[$0] }
+        let names = Self.safariTypeNames.filter { !$0.types.isDisjoint(with: types) }.map(\.name)
+        if names.isEmpty { return false }
+        trigger.resourceType = names
         if types == [.subdocument] { trigger.loadContext = ["child-frame"] }
         if types == [.document] { trigger.loadContext = ["top-frame"] }
         return true
