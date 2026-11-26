@@ -89,7 +89,8 @@ final class AppModel: ObservableObject {
             }
             settings = stored
             if case .saveFailed = settingsIssue { settingsIssue = nil }
-            if changed { Task { await engine.scheduleRun() } }
+            // The manual-update UI test needs every sync to come from its Update tap.
+            if changed && !SieveApp.testsManualFilterUpdate { Task { await engine.scheduleRun() } }
             return true
         } catch is SettingsStore.ReadError {
             settingsUnavailable = true
