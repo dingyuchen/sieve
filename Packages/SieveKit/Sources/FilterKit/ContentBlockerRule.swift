@@ -104,12 +104,7 @@ public struct ContentBlockerRule: Codable, Hashable, Sendable {
         func array(_ name: StaticString, _ values: [String]?) {
             guard let values else { return }
             key(name)
-            out.append(UInt8(ascii: "["))
-            for (i, value) in values.enumerated() {
-                if i > 0 { out.append(UInt8(ascii: ",")) }
-                JSONText.appendString(value, to: &out)
-            }
-            out.append(UInt8(ascii: "]"))
+            JSONText.appendStrings(values, to: &out)
         }
         array("if-domain", trigger.ifDomain)
         array("load-context", trigger.loadContext)
@@ -128,6 +123,16 @@ public struct ContentBlockerRule: Codable, Hashable, Sendable {
 
 enum JSONText {
     private static let hex: [UInt8] = Array("0123456789abcdef".utf8)
+
+    /// Appends `values` as a JSON array of strings.
+    static func appendStrings(_ values: [String], to out: inout [UInt8]) {
+        out.append(UInt8(ascii: "["))
+        for (i, value) in values.enumerated() {
+            if i > 0 { out.append(UInt8(ascii: ",")) }
+            appendString(value, to: &out)
+        }
+        out.append(UInt8(ascii: "]"))
+    }
 
     /// Appends `string` as a JSON string literal, escaped as `JSONEncoder` escapes it with
     /// `.withoutEscapingSlashes`: quote, backslash and control characters only.

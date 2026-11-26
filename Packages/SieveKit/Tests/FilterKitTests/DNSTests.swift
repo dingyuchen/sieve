@@ -30,6 +30,27 @@ final class DNSBlocklistTests: XCTestCase {
         XCTAssertTrue(list.isBlocked("plain-domain.io"))
     }
 
+    /// Non-ASCII lines take the string path, ASCII lines the byte path; both agree.
+    func testNonASCIILinesAndLineEndings() throws {
+        let lines = [
+            "\u{00A0}ads.example.org\u{3000}",  // Unicode spaces around an ASCII host: trimmed
+            "bücher.example",  // not an ASCII hostname: skipped
+            "||Track.Example.net^",
+            "0.0.0.0 x.example.com",
+        ]
+        var whole = DNSBlocklistBuilder()
+        whole.add(listText: lines.joined(separator: "\r\n"))
+        var byLine = DNSBlocklistBuilder()
+        for line in lines { byLine.add(line: line) }
+        XCTAssertEqual(whole.build(), byLine.build())
+        XCTAssertEqual(whole.skipped, 1)
+        let list = try DNSBlocklist(data: whole.build())
+        XCTAssertEqual(list.blockedCount, 3)
+        XCTAssertTrue(list.isBlocked("ads.example.org"))
+        XCTAssertTrue(list.isBlocked("track.example.net"))
+        XCTAssertTrue(list.isBlocked("x.example.com"))
+    }
+
     func testRejectsCorruptData() {
         XCTAssertThrowsError(try DNSBlocklist(data: Data("nope".utf8)))
         var data = DNSBlocklistBuilder().build()

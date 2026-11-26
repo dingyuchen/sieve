@@ -122,6 +122,7 @@ public struct RuleParser: Sendable {
         if Self.isProcedural(selector) {
             return .advanced(AdvancedRule(kind: .procedural, value: selector, domains: domains, isException: isException))
         }
+        // Bytes, like CSS's own tokenizer: a brace followed by a combining mark is still a brace.
         if selector.utf8Contains(byte: UInt8(ascii: "{")) || selector.utf8Contains(byte: UInt8(ascii: "}")) {
             return .unsupported(reason: "invalid selector")
         }
@@ -243,6 +244,11 @@ public struct RuleParser: Sendable {
     // Options are split at ASCII delimiters (`$`, `,`, `=`, `~`) found by byte, as AdGuard's
     // tokenizer does, so a delimiter followed by a combining mark still counts as a delimiter.
 
+    /// `a,b=c,~d` → [`a`, `b=c`, `~d`].
+    private static func optionList(_ text: Substring, omittingEmpty: Bool) -> [Substring] {
+        text.utf8.split(separator: UInt8(ascii: ","), omittingEmptySubsequences: omittingEmpty).map { Substring($0) }
+    }
+
     /// `~Name=value` → `name`.
     private static func optionName(_ option: Substring) -> String {
         var name = option.utf8.firstIndex(of: UInt8(ascii: "=")).map { option[..<$0] } ?? option
@@ -261,7 +267,7 @@ public struct RuleParser: Sendable {
 
     private static func looksLikeOptions(_ text: Substring) -> Bool {
         guard !text.isEmpty else { return false }
-        return text.split(separator: ",", omittingEmptySubsequences: false).allSatisfy { opt in
+        return optionList(text, omittingEmpty: false).allSatisfy { opt in
             let name = optionName(opt)
             return supportedOptions.contains(name) || unsupportedOptions.contains(name)
         }
@@ -302,7 +308,7 @@ public struct RuleParser: Sendable {
         var scope: ExceptionScope = []
         var onlyIneffectiveOptions = false
         if let optionsPart {
-            for option in optionsPart.split(separator: ",") {
+            for option in Self.optionList(optionsPart, omittingEmpty: true) {
                 let negated = Self.isNegated(option)
                 let name = Self.optionName(option)
                 let value = Self.optionValue(option)

@@ -52,6 +52,10 @@ final class RuleParserTests: XCTestCase {
         XCTAssertTrue(afterDollar.resourceTypes.isEmpty, "\\u0301script is not the script option")
         XCTAssertNil(SafariRegex.fromPattern(afterDollar.pattern), "the non-ASCII pattern is skipped")
         guard case .unsupported = parser.parse("||ads.example^$domain=\u{0301}a.com") else { return XCTFail() }
+        // An accent after a comma must not hide the option that follows it.
+        let hidden = try XCTUnwrap(network("||ads.example^$script=\u{0301}x,\u{0301}domain=foo.example"))
+        XCTAssertTrue(hidden.resourceTypes.isEmpty, "would block scripts on every site")
+        XCTAssertNil(SafariRegex.fromPattern(hidden.pattern), "the non-ASCII pattern is skipped")
     }
 
     func testUnsupportedOptionsSkipRule() {

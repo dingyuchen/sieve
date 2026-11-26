@@ -21,25 +21,17 @@ public struct AdvancedRuleSet: Codable, Sendable {
     public func encoded() throws -> Data {
         var out: [UInt8] = []
         out.reserveCapacity(rules.count * 160)
-        func strings(_ values: [String]) {
-            out.append(UInt8(ascii: "["))
-            for (i, value) in values.enumerated() {
-                if i > 0 { out.append(UInt8(ascii: ",")) }
-                JSONText.appendString(value, to: &out)
-            }
-            out.append(UInt8(ascii: "]"))
-        }
         out.append(contentsOf: #"{"cosmeticDisabledHosts":"#.utf8)
-        strings(cosmeticDisabledHosts)
+        JSONText.appendStrings(cosmeticDisabledHosts, to: &out)
         out.append(contentsOf: #","rules":["#.utf8)
         for (i, rule) in rules.enumerated() {
             if i > 0 { out.append(UInt8(ascii: ",")) }
             out.append(contentsOf: #"{"args":"#.utf8)
-            strings(rule.args)
+            JSONText.appendStrings(rule.args, to: &out)
             out.append(contentsOf: #","domains":{"exclude":"#.utf8)
-            strings(rule.domains.exclude)
+            JSONText.appendStrings(rule.domains.exclude, to: &out)
             out.append(contentsOf: #","include":"#.utf8)
-            strings(rule.domains.include)
+            JSONText.appendStrings(rule.domains.include, to: &out)
             out.append(contentsOf: #"},"isException":"#.utf8)
             out.append(contentsOf: (rule.isException ? "true" : "false").utf8)
             out.append(contentsOf: #","kind":"#.utf8)
@@ -49,7 +41,7 @@ public struct AdvancedRuleSet: Codable, Sendable {
             out.append(UInt8(ascii: "}"))
         }
         out.append(contentsOf: #"],"scriptsDisabledHosts":"#.utf8)
-        strings(scriptsDisabledHosts)
+        JSONText.appendStrings(scriptsDisabledHosts, to: &out)
         out.append(UInt8(ascii: "}"))
         return Data(out)
     }
