@@ -79,10 +79,15 @@ public struct DNSBlocklistBuilder: Sendable {
     ]
 
     public mutating func add(listText: String) {
-        listText.forEachLine { add(line: String($0)) }
+        listText.forEachLine { line in
+            let handled = line.utf8.withContiguousStorageIfAvailable { addASCII(line: $0) } ?? false
+            if !handled { add(line: String(line)) }
+        }
     }
 
     public mutating func add(line raw: String) {
+        var raw = raw
+        if raw.withUTF8({ addASCII(line: $0) }) { return }
         var line = Substring(raw.trimmingCharacters(in: .whitespaces))
         if line.isEmpty || line.hasPrefix("!") || line.hasPrefix("#") || line.hasPrefix("[") { return }
         if let hash = line.firstIndex(of: "#") { line = line[..<hash] }  // inline hosts comments
@@ -112,6 +117,75 @@ public struct DNSBlocklistBuilder: Sendable {
         } else {
             skipped += 1
         }
+    }
+
+    private static let asciiHostsSinks = hostsSinks.map { Array($0.utf8) }
+    private static let asciiIgnoredHosts = ignoredHosts.map { Array($0.utf8) }
+
+    /// `add(line:)` for an ASCII line, on its bytes. Returns false, doing nothing, if the
+    /// line isn't ASCII: `add(line:)` then handles it with Unicode-aware string operations.
+    private mutating func addASCII(line bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+        guard bytes.allSatisfy({ $0 < 0x80 }) else { return false }
+        // Trim as `.whitespaces` does: its only ASCII members are space and tab.
+        func isBlank(_ byte: UInt8) -> Bool { byte == UInt8(ascii: " ") || byte == UInt8(ascii: "\t") }
+        var lo = 0, hi = bytes.count
+        while lo < hi, isBlank(bytes[lo]) { lo += 1 }
+        while hi > lo, isBlank(bytes[hi - 1]) { hi -= 1 }
+        guard lo < hi else { return true }
+        switch bytes[lo] {
+        case UInt8(ascii: "!"), UInt8(ascii: "#"), UInt8(ascii: "["): return true
+        default: break
+        }
+        if let hash = bytes[lo..<hi].firstIndex(of: UInt8(ascii: "#")) { hi = hash }  // inline hosts comments
+
+        var isException = false
+        if hi - lo >= 2, bytes[lo] == UInt8(ascii: "@"), bytes[lo + 1] == UInt8(ascii: "@") { isException = true; lo += 2 }
+
+        if hi - lo >= 2, bytes[lo] == UInt8(ascii: "|"), bytes[lo + 1] == UInt8(ascii: "|") {
+            let start = lo + 2
+            var end = hi
+            if let dollar = bytes[start..<end].firstIndex(of: UInt8(ascii: "$")) {
+                // Only plain blocking modifiers keep the rule's meaning at the DNS level.
+                let options = bytes[(dollar + 1)..<end].split(separator: UInt8(ascii: ","))
+                guard options.allSatisfy({ $0.elementsEqual("important".utf8) }) else { skipped += 1; return true }
+                end = dollar
+            }
+            if end - start >= 2, bytes[end - 2] == UInt8(ascii: "^"), bytes[end - 1] == UInt8(ascii: "|") {
+                end -= 2
+            } else if end > start, bytes[end - 1] == UInt8(ascii: "^") {
+                end -= 1
+            }
+            insert(ascii: bytes[start..<end], exception: isException)
+            return true
+        }
+        if isException { skipped += 1; return true }
+
+        let parts = bytes[lo..<hi].split(whereSeparator: isBlank)
+        if parts.count >= 2, Self.asciiHostsSinks.contains(where: { $0.elementsEqual(parts[0]) }) {
+            for host in parts.dropFirst() { insert(ascii: host, exception: false) }
+        } else if parts.count == 1 {
+            insert(ascii: parts[0], exception: false)
+        } else {
+            skipped += 1
+        }
+        return true
+    }
+
+    /// `insert(_:exception:)` for ASCII bytes: normalises, validates and hashes in place.
+    private mutating func insert(ascii raw: Slice<UnsafeBufferPointer<UInt8>>, exception: Bool) {
+        // Domain.normalize: trim whitespace and newlines, lowercase, drop trailing dots.
+        var lo = raw.startIndex, hi = raw.endIndex
+        func isSpace(_ byte: UInt8) -> Bool { byte == UInt8(ascii: " ") || (0x09...0x0D).contains(byte) }
+        while lo < hi, isSpace(raw[lo]) { lo += 1 }
+        while hi > lo, isSpace(raw[hi - 1]) { hi -= 1 }
+        while hi > lo, raw[hi - 1] == UInt8(ascii: ".") { hi -= 1 }
+        let host = raw[lo..<hi].lazy.map { (UInt8(ascii: "A")...UInt8(ascii: "Z")).contains($0) ? $0 | 0x20 : $0 }
+        guard Domain.isValidHostname(utf8: host), host.contains(UInt8(ascii: ".")),
+              !Self.asciiIgnoredHosts.contains(where: { $0.elementsEqual(host) }) else {
+            skipped += 1
+            return
+        }
+        if exception { allowed.insert(fnv1a64(host)) } else { blocked.insert(fnv1a64(host)) }
     }
 
     private mutating func insert(_ raw: String, exception: Bool) {
