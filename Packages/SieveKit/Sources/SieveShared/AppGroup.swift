@@ -37,6 +37,30 @@ public enum AppGroup {
     }
 }
 
+/// The website access last reported by the running Safari web extension.
+public enum SafariWebsiteAccess {
+    private static var statusURL: URL { AppGroup.containerURL.appendingPathComponent("safari-website-access") }
+
+    public static var allowsAllWebsites: Bool {
+        guard let report = try? Data(contentsOf: statusURL),
+              let date = try? JSONDecoder().decode(Date.self, from: report) else { return false }
+        let age = Date.now.timeIntervalSince(date)
+        return (0..<24 * 60 * 60).contains(age)
+    }
+
+    public static func report(allWebsitesAllowed: Bool) {
+        let wasAllowed = allowsAllWebsites
+        guard wasAllowed || allWebsitesAllowed else { return }
+        do {
+            let report = allWebsitesAllowed ? try JSONEncoder().encode(Date.now) : Data()
+            try report.write(to: statusURL, options: .atomic)
+            if wasAllowed != allWebsitesAllowed { DarwinNotification.safariWebsiteAccessChanged.post() }
+        } catch {
+            // A later permission check can publish the state again.
+        }
+    }
+}
+
 /// File layout inside the App Group container.
 public struct SharedPaths: Sendable {
     public let root: URL
@@ -52,10 +76,16 @@ public struct SharedPaths: Sendable {
 
     public func listText(id: String) -> URL { listsDirectory.appendingPathComponent("\(id).txt") }
     public func shard(_ shard: BlockerShard) -> URL { shardsDirectory.appendingPathComponent("\(shard.rawValue).json") }
-    public func shardBackup(_ shard: BlockerShard) -> URL { shardsDirectory.appendingPathComponent("\(shard.rawValue).previous.json") }
+    public var downloads: URL { root.appendingPathComponent("downloads.json") }
+    public var build: URL { root.appendingPathComponent("build.json") }
+    public var safariState: URL { root.appendingPathComponent("safari.json") }
+    public var servedDirectory: URL { root.appendingPathComponent("served", isDirectory: true) }
+    public var goodDirectory: URL { root.appendingPathComponent("good", isDirectory: true) }
+    public func served(_ shard: BlockerShard) -> URL { servedDirectory.appendingPathComponent("\(shard.rawValue).json") }
+    public func good(_ shard: BlockerShard) -> URL { goodDirectory.appendingPathComponent("\(shard.rawValue).json") }
 
     public func createDirectories() throws {
-        for dir in [listsDirectory, shardsDirectory] {
+        for dir in [listsDirectory, shardsDirectory, servedDirectory, goodDirectory] {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
     }

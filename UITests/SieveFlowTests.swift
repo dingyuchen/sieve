@@ -28,16 +28,17 @@ final class SieveFlowTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["0 of 5 enabled"].exists, "Blockers should start disabled")
 
         // The Safari section links to Safari's extension settings.
-        let openExtensionSettings = app.buttons.matching(identifier: "Open Safari Extension Settings")
-        waitFor(openExtensionSettings.firstMatch).tap()
-        let settings = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
-        // The Simulator's Settings can't show the Safari Extensions page itself, so only check
-        // that Settings comes forward (via the fallback on the iOS 26.3 Simulator).
-        XCTAssertTrue(settings.wait(for: .runningForeground, timeout: 10), "Settings should open")
-        pause(2.5)
-        attachScreenshot("Safari extension settings opened from Sieve")
-        app.activate()
-        waitFor(app.navigationBars["Sieve"])
+        let limitNote = app.staticTexts.matching(identifier: "safari-settings-limit-note").firstMatch
+        XCTAssertFalse(limitNote.exists, "Fresh onboarding should start with a full request budget")
+        let openedSettings = openAndReturnFromSafariExtensionSettings(recording: true)
+        XCTAssertFalse(limitNote.exists, "One tap should leave a request available")
+        if openedSettings {
+            waitFor(app.staticTexts["safari-settings-retry-hint"])
+        }
+        openAndReturnFromSafariExtensionSettings()
+        if #available(iOS 26.2, *) {
+            waitFor(limitNote, timeout: 5, "Two taps should use the shared request budget")
+        }
         pause()
         app.swipeUp(); pause(0.8); app.swipeUp(); pause(2)
         XCTAssertGreaterThan(sieve.ruleCount("Ads") ?? 0, 1000, "Ads shard should have rules")
@@ -54,6 +55,13 @@ final class SieveFlowTests: XCTestCase {
 
         // Turn everything on from Safari's page menu → Manage Extensions.
         safari.enableAllExtensions(self)
+        app.activate()
+        waitUntil(timeout: 10, "The advanced settings button should remain before granting website access") {
+            app.buttons["advanced-safari-extension-settings"].exists && safariExtensionSettingsButtons.count == 1
+        }
+        attachScreenshot("Advanced settings button before granting access")
+        pause()
+        safari.app.activate()
         pause()
         safari.openSievePopup(self)  // grants Sieve Advanced access to every website
         waitFor(safari.popupButton)
@@ -70,10 +78,11 @@ final class SieveFlowTests: XCTestCase {
         // Back in Sieve: every blocker reports enabled.
         app.activate()
         waitUntil(timeout: 10, "Protection should show 5 of 5 enabled") { app.staticTexts["5 of 5 enabled"].exists }
-        // Only Sieve Advanced's settings link remains once every blocker is on.
-        XCTAssertEqual(app.buttons.matching(identifier: "Open Safari Extension Settings").count, 1,
-                       "The blockers' settings link should hide once all are enabled")
-        pause(1.5)
+        waitUntil(timeout: 10, "Both settings buttons should hide after setup") {
+            safariExtensionSettingsButtons.count == 0
+        }
+        attachScreenshot("Advanced settings button hidden after granting access")
+        pause(2.5)
 
         if !protectedRightAway {
             // Diagnostic only: the test has already failed above (protection must work as soon
@@ -104,15 +113,13 @@ final class SieveFlowTests: XCTestCase {
         waitFor(app.navigationBars["Filters"])
         pause(1.5)
 
-        // Turn on EasyList (off by default) and apply.
+        // Turn on EasyList (off by default).
         let easyList = app.switches.matching(NSPredicate(format: "label BEGINSWITH 'EasyList,'")).firstMatch
         waitFor(easyList)
         XCTAssertEqual(easyList.value as? String, "0")
         sieve.flip(easyList)
-        pause()
         XCTAssertEqual(easyList.value as? String, "1", "EasyList did not switch on")
-        waitFor(app.buttons["Apply changes"]).tap()
-        waitFor(sieve.busy.firstMatch, timeout: 10, "Apply changes did not start an update")
+        waitFor(sieve.busy.firstMatch, timeout: 10, "Toggling a list did not start an update")
         sieve.waitForUpdateToFinish(self)
         pause()
         let easyListRow = app.switches.matching(NSPredicate(format: "label BEGINSWITH 'EasyList,'")).firstMatch
@@ -136,12 +143,15 @@ final class SieveFlowTests: XCTestCase {
         }
         url.typeText(testSite + "/custom-list.txt"); pause(1)
         XCTAssertTrue(add.isEnabled, "Add should enable for a valid URL")
-        app.buttons["Safari · Ads"].firstMatch.tap(); pause(0.8)
+        // Keep the custom-list edit on a separate blocker so applying it doesn't
+        // recompile the large Ads shard with EasyList enabled.
+        app.buttons["Safari · Annoyances"].firstMatch.tap(); pause(0.8)
         add.tap()
         pause()
         let custom = app.switches.matching(NSPredicate(format: "label BEGINSWITH 'Sieve test list'")).firstMatch
-        waitFor(custom, timeout: 5, "Custom list did not appear under Ads")
-        waitFor(app.buttons["Apply changes"]).tap()
+        for _ in 0..<4 where !custom.isHittable { app.swipeUp() }
+        waitFor(custom, timeout: 5, "Custom list did not appear under Annoyances")
+        pause(2)
         sieve.waitForUpdateToFinish(self)
         pause()
         XCTAssertTrue(custom.label.contains("Updated"), "Custom list should download, shows: \(custom.label)")
@@ -153,7 +163,7 @@ final class SieveFlowTests: XCTestCase {
         safari.expectPage(["clist": "HIDDEN", "list": "BLOCKED"], timeout: 40, self, "Custom list rule:")
         pause(2)
 
-        // Swipe to delete the custom list and apply again.
+        // Swipe to delete the custom list.
         app.activate()
         waitFor(custom)
         custom.swipeLeft(); pause(0.8)
@@ -161,12 +171,13 @@ final class SieveFlowTests: XCTestCase {
         pause()
         XCTAssertFalse(custom.exists, "Custom list should be deleted")
         // Built-in lists cannot be deleted.
+        for _ in 0..<4 where !easyListRow.isHittable { app.swipeDown() }
         easyListRow.swipeLeft(); pause(0.8)
         XCTAssertFalse(app.buttons["Delete"].exists, "Built-in lists should not offer Delete")
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2)).tap()
         // Turn EasyList back off.
         sieve.flip(easyListRow); pause(0.8)
-        waitFor(app.buttons["Apply changes"]).tap()
+        pause(2)
         sieve.waitForUpdateToFinish(self)
         pause()
 
@@ -279,7 +290,7 @@ final class SieveFlowTests: XCTestCase {
         pause(1.5)
         safari.app.buttons["Turn off on this site"].tap()
         var t0 = Date()
-        waitFor(safari.app.staticTexts["Protection is off for this site"], timeout: 300, "Popup did not confirm the site is off")
+        guard safari.waitForPopupConfirmation("Protection is off for this site") else { return }
         print("TIMING popup turn off → confirmed in \(Int(Date().timeIntervalSince(t0)))s")
         pause(1.5)
         safari.closePopup()
@@ -299,7 +310,7 @@ final class SieveFlowTests: XCTestCase {
         pause(1.5)
         safari.app.buttons["Turn protection back on"].tap()
         t0 = Date()
-        waitFor(safari.app.staticTexts["Protection is on"], timeout: 300, "Popup did not confirm protection is back on")
+        guard safari.waitForPopupConfirmation("Protection is on") else { return }
         print("TIMING popup turn on → confirmed in \(Int(Date().timeIntervalSince(t0)))s")
         pause(1.5)
         safari.closePopup()
@@ -321,11 +332,19 @@ final class SieveFlowTests: XCTestCase {
         waitFor(app.navigationBars["Sieve"])
         pause()
 
-        // Manual update from the toolbar re-downloads every list.
+        // Manual update from the toolbar re-downloads every list. With nothing new to convert
+        // or reload it can finish in about a second, before the status capsule is seen, so
+        // check that the lists were just checked instead.
         app.navigationBars["Sieve"].buttons["Update filters"].tap()
-        waitFor(sieve.busy.firstMatch, timeout: 10, "Update filters did not start an update")
         sieve.waitForUpdateToFinish(self)
+        sieve.tab("Filters")
+        let base = app.switches.matching(NSPredicate(format: "label BEGINSWITH 'AdGuard Base,'")).firstMatch
+        waitFor(base)
+        XCTAssertTrue(base.label.contains("Updated now") || base.label.contains("second"),
+                      "Update filters did not check the lists, AdGuard Base shows: \(base.label)")
         pause(1.5)
+        sieve.tab("Protection")
+        waitFor(app.navigationBars["Sieve"])
 
         let dns = app.switches.matching(NSPredicate(format: "label BEGINSWITH 'DNS protection'")).firstMatch
         app.swipeUp(); pause()
@@ -404,4 +423,50 @@ final class SieveFlowTests: XCTestCase {
         }
     }
     #endif
+
+    private var safariExtensionSettingsButtons: XCUIElementQuery {
+        sieve.app.buttons.matching(NSPredicate(format: "label ENDSWITH %@", "Open Safari Extension Settings"))
+    }
+
+    @discardableResult
+    private func openAndReturnFromSafariExtensionSettings(recording: Bool = false) -> Bool {
+        let app = sieve.app
+        let settings = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
+        let instructions = app.alerts["Safari Extension Settings"]
+        let extensionPage = settings.navigationBars.matching(
+            NSPredicate(format: "identifier == %@ OR identifier BEGINSWITH %@", "Extensions", "Sieve ")
+        ).firstMatch
+
+        let button = waitFor(safariExtensionSettingsButtons.firstMatch)
+        guard waitUntil(timeout: 5, "The settings button should be ready for another tap", { button.isEnabled }) else {
+            return false
+        }
+        button.tap()
+        guard waitUntil(timeout: 10, "Expected Safari Extensions or manual instructions", {
+            if settings.state == .runningForeground { return extensionPage.exists }
+            return instructions.exists
+        }) else { return false }
+
+        if recording { attachScreenshot("Safari extension settings from Sieve") }
+        let openedSettings = settings.state == .runningForeground
+        if openedSettings {
+            // Return the way a person would: the system's "Return to Sieve" breadcrumb, which
+            // SpringBoard draws in the status bar (seen as "breadcrumb" on the iOS 27 Simulator).
+            let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+            let breadcrumb = springboard.buttons["breadcrumb"]
+            let legacyBreadcrumb = settings.statusBars.buttons["Sieve"]
+            if breadcrumb.waitForExistence(timeout: 3), breadcrumb.isHittable {
+                breadcrumb.tap()
+            } else if legacyBreadcrumb.exists, legacyBreadcrumb.isHittable {
+                legacyBreadcrumb.tap()
+            } else {
+                XCTFail("Settings should offer the Return to Sieve breadcrumb")
+                app.activate()
+            }
+        } else {
+            instructions.buttons["OK"].tap()
+        }
+        waitFor(app.navigationBars["Sieve"])
+        return openedSettings
+    }
 }

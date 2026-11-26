@@ -7,7 +7,7 @@ websites, and screen-record each flow.
 | Flow | What it does |
 |---|---|
 | `test01_Onboarding` | Erased device → first launch downloads and converts lists → enable all six extensions from Safari's page menu → grant Sieve Advanced → test page blocked |
-| `test02_Filters` | Turn on EasyList and apply → add a custom list (URL validation) → its rule hides an element in Safari → swipe to delete it (built-in lists can't be deleted) |
+| `test02_Filters` | Turn on EasyList → add a custom list (URL validation) → its rule hides an element in Safari → swipe to delete it (built-in lists can't be deleted) |
 | `test03_MyRules` | Rules for every layer (network, CSS, `:has-text()`, scriptlet) → Save → all five checks blocked in Safari |
 | `test04_Allowlist` | Validate and add a domain → page unprotected → swipe to remove → protected again |
 | `test05_SafariPopupToggle` | Sieve Advanced popup → turn off / back on for the site → the app's allowlist follows |
@@ -28,7 +28,13 @@ scripts/record-flows.sh <simulator-udid> recordings test03_MyRules realworld
 
 The script builds, serves `Site/` on `http://localhost:8765`, reboots the simulator before
 each flow (erases it before `test01`), records with `simctl io recordVideo`, and writes
-`recordings/<flow>.mp4` plus a log. It exits non-zero if any flow fails. Set `SIEVE_TEST_PORT` to use a different port.
+`recordings/<flow>.mp4` plus a log. It reports build, simulator, test and movie timings
+and exits non-zero if any flow fails. Set `SIEVE_TEST_PORT` to use a different port.
+
+The script builds with Swift optimization enabled and retains Debug features for the
+simulator-only tests. Set `XCODEBUILD_EXTRA="SWIFT_OPTIMIZATION_LEVEL=-Onone"` to record an
+unoptimized build. Safari still compiles the real rules, so applying filters and editing
+the allowlist can take minutes on a busy host.
 
 ## Simulator caveats
 

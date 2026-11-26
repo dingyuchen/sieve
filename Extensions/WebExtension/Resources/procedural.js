@@ -8,23 +8,29 @@ const SieveProcedural = (() => {
   const OPERATORS = new Set([
     "has-text", "-abp-contains", "contains", "upward", "nth-ancestor", "xpath", "matches-css",
     "matches-css-before", "matches-css-after", "min-text-length", "remove", "matches-attr",
-    "matches-path", "has", "-abp-has", "if", "if-not", "matches-media", "watch-attr", "others",
-    "matches-property",
+    "matches-path", "has", "-abp-has", "if", "if-not", "matches-media", "watch-attr",
   ]);
+  // Operators whose argument is itself a procedural selector.
+  const NESTED = new Set(["has", "-abp-has", "if", "if-not"]);
+  const escapeRegex = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const proceduralOperators = [...OPERATORS].filter((op) => op !== "has").map(escapeRegex);
+  const proceduralOperatorPattern = new RegExp(":(?:" + proceduralOperators.join("|") + ")\\(");
 
   function toRegex(s) {
     const m = /^\/(.+)\/([imsu]*)$/.exec(s);
     if (m) {
       try { return new RegExp(m[1], m[2]); } catch (e) { return /(?!)/; }
     }
-    return new RegExp(s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    return new RegExp(escapeRegex(s));
   }
 
   function hasProceduralOperator(text) {
-    return /:(has-text|-abp-contains|contains|upward|nth-ancestor|xpath|matches-css|min-text-length|remove|matches-attr|-abp-has|if|if-not)\(/.test(text);
+    return proceduralOperatorPattern.test(text);
   }
 
-  // Splits a selector into a CSS prefix followed by operator / CSS steps.
+  // Splits a selector into a CSS prefix followed by operator / CSS steps. Nested selectors
+  // are parsed too. Throws if an argument is invalid, so the caller skips the whole rule:
+  // skipping only a step could turn a surrounding :if-not() into "matches everything".
   function parse(selector) {
     const steps = [];
     let prefix = null;
@@ -69,7 +75,10 @@ const SieveProcedural = (() => {
             buf += ":has(" + arg + ")";
           } else {
             flush();
-            steps.push({ op: m[1], arg });
+            if (m[1] === "min-text-length" && !/^\s*\d+\s*$/.test(arg)) {
+              throw new Error("invalid :min-text-length threshold");
+            }
+            steps.push({ op: m[1], arg, sub: NESTED.has(m[1]) ? parse(arg) : undefined });
           }
           i = j + 1;
           continue;
@@ -121,7 +130,7 @@ const SieveProcedural = (() => {
         return allElements(nodes, root).filter((el) => re.test(el.textContent || ""));
       }
       case "min-text-length": {
-        const n = Number(arg) || 0;
+        const n = Number(arg);  // a whole number: parse() rejects anything else
         return allElements(nodes, root).filter((el) => (el.textContent || "").length >= n);
       }
       case "upward":
@@ -176,18 +185,20 @@ const SieveProcedural = (() => {
       case "has":
       case "-abp-has":
       case "if": {
-        const sub = parse(arg);
+        const sub = step.sub;
         if (!sub) return [];
         return allElements(nodes, root).filter((el) => execute(sub, el).length > 0);
       }
       case "if-not": {
-        const sub = parse(arg);
+        const sub = step.sub;
         if (!sub) return [];
         return allElements(nodes, root).filter((el) => execute(sub, el).length === 0);
       }
-      default:
-        // remove (handled by the caller), watch-attr / others / matches-property: best effort pass-through.
+      case "remove": // The caller removes the matched elements.
+      case "watch-attr": // Watching attributes does not narrow the match.
         return nodes;
+      default:
+        return [];
     }
   }
 
@@ -239,7 +250,7 @@ const SieveProcedural = (() => {
     else start();
   }
 
-  return { run, parse, execute };
+  return { run, parse, execute, operators: [...OPERATORS] };
 })();
 
 if (typeof module !== "undefined") module.exports = SieveProcedural;

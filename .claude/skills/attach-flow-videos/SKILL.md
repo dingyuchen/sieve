@@ -14,7 +14,7 @@ Follow `UITests/README.md`. The points that matter for a PR:
 - **Use an iOS 26.x simulator** that no other session is using. Content blockers can't reload on iOS 27.0.
 - **Record every flow in one run**: `scripts/record-flows.sh <udid> <out-dir>`. The flows build on each other's state. `test01` erases the device, and `realworld` ends by uninstalling Sieve. So a single later flow can't be re-run on its own after a full run, and neither can a run that was killed partway. Start again from `test01`.
 - **Check host load first** with `uptime` and `xcrun simctl list devices booted`. Other recording sessions on the same Mac make Safari's toolbar stop responding to tests, which shows up as `Failed to tap "ReloadButton"` or `Missing "Sieve Advanced"`. When `test01` fails that way, every later flow fails too. Wait for the other session to finish before re-recording. Wait on its PID with `while kill -0 <pid>; do sleep 30; done`, not with `pgrep -f <pattern>`, because the pattern also matches the waiting shell's own command line.
-- Run the script in the background. A full run takes 45–70 minutes.
+- Run the script in the background. It reports time spent on the build, simulator setup, UI tests and movie processing. Safari rule compilation can take minutes, especially on a busy host.
 - Read the script's PASSED/FAILED summary and `<out-dir>/<flow>.log`. The script exits non-zero if any flow fails, but a pipe such as `| grep` hides that exit code.
 
 ## 2. Compress

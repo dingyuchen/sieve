@@ -101,7 +101,6 @@ final class SafariConverterTests: XCTestCase {
             case .ignorePreviousRules:
                 if r.trigger.urlFilter == ".*" { return "document" }
                 return r.trigger.resourceType == ["document"] ? "elemhide" : "exception"
-            default: return "?"
             }
         }
         XCTAssertEqual(kinds, ["block", "exception", "generic", "specific", "elemhide", "important", "document"])
@@ -159,5 +158,32 @@ final class SafariConverterTests: XCTestCase {
         XCTAssertTrue(json.contains("\"load-type\":[\"third-party\"]"))
         XCTAssertTrue(json.contains("\"url-filter-is-case-sensitive\":true"))
         XCTAssertFalse(json.contains("\\/"), "slashes must not be escaped")
+    }
+
+    /// The hand-written encoder must write exactly what JSONEncoder wrote before it.
+    func testEncodeMatchesJSONEncoder() throws {
+        var full = ContentBlockerRule.Trigger(urlFilter: "^[^:]+://+([^/]+\\.)?a\"b/c")
+        full.urlFilterIsCaseSensitive = false
+        full.ifDomain = ["*a.com", "*b.com"]
+        full.unlessDomain = []
+        full.resourceType = ["image", "script"]
+        full.loadType = ["third-party"]
+        full.loadContext = ["child-frame"]
+        var tricky = ContentBlockerRule.Trigger(urlFilter: ".*")
+        tricky.urlFilterIsCaseSensitive = true
+        let control = (0..<0x20).map { String(UnicodeScalar(UInt8($0))) }.joined()
+        var rules = [
+            ContentBlockerRule(trigger: full, action: .init(type: .block)),
+            ContentBlockerRule(trigger: tricky, action: .init(type: .cssDisplayNone, selector: "a[href^=\"x\"], .é😀 \\ \u{7F} \(control)")),
+            ContentBlockerRule(trigger: .init(urlFilter: ""), action: .init(type: .ignorePreviousRules, selector: "")),
+        ]
+        rules += convert(["||ads.com^$third-party,match-case", "example.com##.ad", "@@||x.org^$elemhide", "@@||y.org^$document", "/ad[0-9]+/$image,domain=a.com|~b.com"])
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes, .sortedKeys]
+        XCTAssertEqual(try ContentBlockerRule.encode(rules), try encoder.encode(rules))
+        // More rules than one encoding piece.
+        let many = (0..<20_000).map { ContentBlockerRule(trigger: .init(urlFilter: "a\($0)\""), action: .init(type: .block)) }
+        XCTAssertEqual(try ContentBlockerRule.encode(many), try encoder.encode(many))
+        XCTAssertEqual(try ContentBlockerRule.encode([]), try encoder.encode([ContentBlockerRule]()))
     }
 }

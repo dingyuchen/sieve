@@ -9,12 +9,10 @@ import Foundation
 /// Layout (little endian):
 ///   "SVDN" | u32 version | u32 blockedCount | u32 allowedCount | u64[blocked] | u64[allowed]
 ///
-/// Versions share the layout. Version 1 files had the user's allowlist baked into
-/// `allowed`; version 2 leaves it to the tunnel (live settings). Both load.
+/// Version 2 leaves the user allowlist to the tunnel, which applies live settings.
 public struct DNSBlocklist: Sendable {
     public static let magic: [UInt8] = Array("SVDN".utf8)
     public static let version: UInt32 = 2
-    static let readableVersions: ClosedRange<UInt32> = 1...2
     static let headerSize = 16
 
     private let data: Data
@@ -25,8 +23,7 @@ public struct DNSBlocklist: Sendable {
 
     public init(data: Data) throws {
         guard data.count >= Self.headerSize, Array(data.prefix(4)) == Self.magic else { throw LoadError.badHeader }
-        let version = data.readUInt32LE(at: 4)
-        guard Self.readableVersions.contains(version) else { throw LoadError.badHeader }
+        guard data.readUInt32LE(at: 4) == Self.version else { throw LoadError.badHeader }
         blockedCount = Int(data.readUInt32LE(at: 8))
         allowedCount = Int(data.readUInt32LE(at: 12))
         guard data.count == Self.headerSize + 8 * (blockedCount + allowedCount) else { throw LoadError.truncated }
@@ -38,14 +35,6 @@ public struct DNSBlocklist: Sendable {
     }
 
     public static let empty = try! DNSBlocklist(data: DNSBlocklistBuilder().build())
-
-    /// The format version in a file's header, or nil if it isn't a readable blocklist header.
-    public static func storedVersion(at url: URL) -> UInt32? {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? handle.close() }
-        guard let header = try? handle.read(upToCount: 8), header.count == 8, Array(header.prefix(4)) == magic else { return nil }
-        return header.readUInt32LE(at: 4)
-    }
 
     /// True if the name or any parent domain is blocked and none is allowlisted.
     public func isBlocked(_ name: String) -> Bool {
@@ -90,36 +79,47 @@ public struct DNSBlocklistBuilder: Sendable {
     ]
 
     public mutating func add(listText: String) {
-        listText.forEachLine { add(line: String($0)) }
+        listText.forEachLine { add(line: $0) }
     }
 
-    public mutating func add(line raw: String) {
-        var line = Substring(raw.trimmingCharacters(in: .whitespaces))
-        if line.isEmpty || line.hasPrefix("!") || line.hasPrefix("#") || line.hasPrefix("[") { return }
-        if let hash = line.firstIndex(of: "#") { line = line[..<hash] }  // inline hosts comments
+    public mutating func add(line raw: String) { add(line: raw[...]) }
+
+    // Syntax characters (`#`, `@@`, `||`, `$`, `,`, `^`, spaces) are found by byte; only
+    // trimming and host normalisation are Unicode-aware.
+    private mutating func add(line raw: Substring) {
+        var line = raw.trimmingWhitespace()[...].utf8
+        func starts(with prefix: String) -> Bool { line.starts(with: prefix.utf8) }
+        if line.isEmpty || starts(with: "!") || starts(with: "#") || starts(with: "[") { return }
 
         var isException = false
-        if line.hasPrefix("@@") { isException = true; line = line.dropFirst(2) }
+        if starts(with: "@@") { isException = true; line = line.dropFirst(2) }
 
-        if line.hasPrefix("||") {
+        if starts(with: "||") {
             var body = line.dropFirst(2)
-            if let dollar = body.firstIndex(of: "$") {
-                let options = body[body.index(after: dollar)...].split(separator: ",")
+            if let dollar = body.firstIndex(of: UInt8(ascii: "$")) {
+                let options = body[body.index(after: dollar)...].split(separator: UInt8(ascii: ","))
                 // Only plain blocking modifiers keep the rule's meaning at the DNS level.
-                guard options.allSatisfy({ $0 == "important" }) else { skipped += 1; return }
+                guard options.allSatisfy({ $0.elementsEqual("important".utf8) }) else { skipped += 1; return }
                 body = body[..<dollar]
             }
-            if body.hasSuffix("^|") { body = body.dropLast(2) } else if body.hasSuffix("^") { body = body.dropLast() }
-            insert(String(body), exception: isException)
+            if body.suffix(2).elementsEqual("^|".utf8) {
+                body = body.dropLast(2)
+            } else if body.last == UInt8(ascii: "^") {
+                body = body.dropLast()
+            }
+            insert(String(Substring(body)), exception: isException)
             return
         }
         if isException { skipped += 1; return }
 
-        let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
-        if parts.count >= 2, Self.hostsSinks.contains(String(parts[0])) {
-            for host in parts.dropFirst() { insert(String(host), exception: false) }
+        // Hosts file or plain domain list. Only these have inline `#` comments; in an adblock
+        // rule above, `#` is part of the URL pattern.
+        if let hash = line.firstIndex(of: UInt8(ascii: "#")) { line = line[..<hash] }
+        let parts = line.split(whereSeparator: { $0 == UInt8(ascii: " ") || $0 == UInt8(ascii: "\t") }).map { String(Substring($0)) }
+        if parts.count >= 2, Self.hostsSinks.contains(parts[0]) {
+            for host in parts.dropFirst() { insert(host, exception: false) }
         } else if parts.count == 1 {
-            insert(String(parts[0]), exception: false)
+            insert(parts[0], exception: false)
         } else {
             skipped += 1
         }
@@ -127,11 +127,12 @@ public struct DNSBlocklistBuilder: Sendable {
 
     private mutating func insert(_ raw: String, exception: Bool) {
         let host = Domain.normalize(raw)
-        guard Domain.isValidHostname(host), host.contains("."), !Self.ignoredHosts.contains(host) else {
+        guard Domain.isValidHostname(host), host.utf8.contains(UInt8(ascii: ".")), !Self.ignoredHosts.contains(host) else {
             skipped += 1
             return
         }
-        if exception { allow(host) } else { block(host) }
+        let hash = fnv1a64(host.utf8)
+        if exception { allowed.insert(hash) } else { blocked.insert(hash) }
     }
 
     public func build() -> Data {

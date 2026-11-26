@@ -45,6 +45,19 @@ final class RuleParserTests: XCTestCase {
         XCTAssertEqual(parser.parse("@@||example.com^$content"), .unsupported(reason: "exception has no iOS effect"))
     }
 
+    /// Delimiters are ASCII bytes, so an accent after one leaves an unknown option name or
+    /// value rather than shifting where the option starts.
+    func testCombiningMarkAfterOptionDelimiter() throws {
+        let afterDollar = try XCTUnwrap(network("||ads.example^$\u{0301}script"))
+        XCTAssertTrue(afterDollar.resourceTypes.isEmpty, "\\u0301script is not the script option")
+        XCTAssertNil(SafariRegex.fromPattern(afterDollar.pattern), "the non-ASCII pattern is skipped")
+        guard case .unsupported = parser.parse("||ads.example^$domain=\u{0301}a.com") else { return XCTFail() }
+        // An accent after a comma must not hide the option that follows it.
+        let hidden = try XCTUnwrap(network("||ads.example^$script=\u{0301}x,\u{0301}domain=foo.example"))
+        XCTAssertTrue(hidden.resourceTypes.isEmpty, "would block scripts on every site")
+        XCTAssertNil(SafariRegex.fromPattern(hidden.pattern), "the non-ASCII pattern is skipped")
+    }
+
     func testUnsupportedOptionsSkipRule() {
         XCTAssertEqual(parser.parse("||example.com/ad.js$script,redirect=noopjs"), .unsupported(reason: "$redirect"))
         XCTAssertEqual(parser.parse("||example.com^$removeparam=utm"), .unsupported(reason: "$removeparam"))
@@ -77,6 +90,16 @@ final class RuleParserTests: XCTestCase {
                        .advanced(AdvancedRule(kind: .procedural, value: "div:has-text(Sponsored)", domains: .init(include: ["example.com"]))))
         XCTAssertEqual(parser.parse("example.com#?#.post:-abp-contains(Ad)"),
                        .advanced(AdvancedRule(kind: .procedural, value: ".post:-abp-contains(Ad)", domains: .init(include: ["example.com"]))))
+        XCTAssertEqual(parser.parse("##.x:watch-attr(class)"),
+                       .advanced(AdvancedRule(kind: .procedural, value: ".x:watch-attr(class)")))
+    }
+
+    func testUnimplementedProceduralOperatorsAreUnsupported() {
+        XCTAssertEqual(parser.parse("example.com##div:others()"), .unsupported(reason: "procedural :others"))
+        XCTAssertEqual(parser.parse("##.x:matches-property(foo)"), .unsupported(reason: "procedural :matches-property"))
+        XCTAssertEqual(parser.parse("##.x:-abp-properties(width:300px)"), .unsupported(reason: "procedural :-abp-properties"))
+        XCTAssertEqual(parser.parse("example.com#@#div:others()"), .unsupported(reason: "procedural :others"))
+        XCTAssertEqual(parser.parse("example.com#?#div:others()"), .unsupported(reason: "procedural :others"))
     }
 
     func testCSSInjection() {

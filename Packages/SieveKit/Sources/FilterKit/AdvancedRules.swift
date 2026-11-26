@@ -16,10 +16,34 @@ public struct AdvancedRuleSet: Codable, Sendable {
         self.scriptsDisabledHosts = scriptsDisabledHosts
     }
 
+    /// Compact JSON with sorted keys, so the same rules always give the same bytes: what
+    /// `JSONEncoder` with `[.withoutEscapingSlashes, .sortedKeys]` writes, but faster.
     public func encoded() throws -> Data {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.withoutEscapingSlashes]
-        return try encoder.encode(self)
+        var out: [UInt8] = []
+        out.reserveCapacity(rules.count * 160)
+        out.append(contentsOf: #"{"cosmeticDisabledHosts":"#.utf8)
+        JSONText.appendStrings(cosmeticDisabledHosts, to: &out)
+        out.append(contentsOf: #","rules":["#.utf8)
+        for (i, rule) in rules.enumerated() {
+            if i > 0 { out.append(UInt8(ascii: ",")) }
+            out.append(contentsOf: #"{"args":"#.utf8)
+            JSONText.appendStrings(rule.args, to: &out)
+            out.append(contentsOf: #","domains":{"exclude":"#.utf8)
+            JSONText.appendStrings(rule.domains.exclude, to: &out)
+            out.append(contentsOf: #","include":"#.utf8)
+            JSONText.appendStrings(rule.domains.include, to: &out)
+            out.append(contentsOf: #"},"isException":"#.utf8)
+            out.append(contentsOf: (rule.isException ? "true" : "false").utf8)
+            out.append(contentsOf: #","kind":"#.utf8)
+            JSONText.appendString(rule.kind.rawValue, to: &out)
+            out.append(contentsOf: #","value":"#.utf8)
+            JSONText.appendString(rule.value, to: &out)
+            out.append(UInt8(ascii: "}"))
+        }
+        out.append(contentsOf: #"],"scriptsDisabledHosts":"#.utf8)
+        JSONText.appendStrings(scriptsDisabledHosts, to: &out)
+        out.append(UInt8(ascii: "}"))
+        return Data(out)
     }
 
     public static func decode(_ data: Data) throws -> AdvancedRuleSet {

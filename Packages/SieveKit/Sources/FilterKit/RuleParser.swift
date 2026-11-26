@@ -8,9 +8,13 @@ public struct RuleParser: Sendable {
     public init(trusted: Bool = false) { self.trusted = trusted }
 
     public func parse(_ rawLine: String) -> ParsedRule {
-        let line = rawLine.trimmingCharacters(in: .whitespaces)
-        if line.isEmpty || line.hasPrefix("!") || line.hasPrefix("[") { return .ignored }
-        if line.hasPrefix("#") && Self.cosmeticMarker(in: line, at: line.startIndex) == nil {
+        parse(trimmed: rawLine.trimmingWhitespace())
+    }
+
+    /// `parse(_:)` for a line already trimmed of whitespace.
+    func parse(trimmed line: String) -> ParsedRule {
+        guard let first = line.utf8.first, first != UInt8(ascii: "!"), first != UInt8(ascii: "[") else { return .ignored }
+        if first == UInt8(ascii: "#") && Self.cosmeticMarker(in: line, at: line.startIndex) == nil {
             return .ignored  // hosts-file style comment
         }
         if let cosmetic = parseCosmetic(line) { return cosmetic }
@@ -21,7 +25,7 @@ public struct RuleParser: Sendable {
 
     private enum CosmeticKind { case hide, procedural, css, cssProcedural, js }
 
-    private static let markers: [(String, CosmeticKind, Bool)] = [
+    private static let markers: [(marker: String, kind: CosmeticKind, isException: Bool)] = [
         ("#@%#", .js, true), ("#%#", .js, false),
         ("#@$?#", .cssProcedural, true), ("#$?#", .cssProcedural, false),
         ("#@$#", .css, true), ("#$#", .css, false),
@@ -29,36 +33,44 @@ public struct RuleParser: Sendable {
         ("#@#", .hide, true), ("##", .hide, false),
     ]
 
-    private static func cosmeticMarker(in line: String, at idx: String.Index) -> (String, CosmeticKind, Bool)? {
-        let rest = line[idx...]
-        return markers.first { rest.hasPrefix($0.0) }
+    /// The marker starting at `idx`, which must be the index of a `#`.
+    private static func cosmeticMarker(in line: String, at idx: String.Index) -> (marker: String, kind: CosmeticKind, isException: Bool)? {
+        let rest = line.utf8[idx...]
+        return markers.first { rest.starts(with: $0.marker.utf8) }
     }
 
-    /// Characters allowed in the domain part before a cosmetic marker.
-    private static func isDomainListChar(_ c: Character) -> Bool {
-        if !c.isASCII { return true }  // IDN; rejected later by the domain parser
-        return c.isLetter || c.isNumber || ".,~*-_".contains(c)
+    /// Bytes allowed in the domain part before a cosmetic marker.
+    private static func isDomainListByte(_ c: UInt8) -> Bool {
+        switch c {
+        case 0x80...: return true  // IDN; rejected later by the domain parser
+        case UInt8(ascii: "a")...UInt8(ascii: "z"), UInt8(ascii: "A")...UInt8(ascii: "Z"), UInt8(ascii: "0")...UInt8(ascii: "9"),
+             UInt8(ascii: "."), UInt8(ascii: ","), UInt8(ascii: "~"), UInt8(ascii: "*"), UInt8(ascii: "-"), UInt8(ascii: "_"):
+            return true
+        default: return false
+        }
     }
 
     private func parseCosmetic(_ line: String) -> ParsedRule? {
-        if line.contains("$$") || line.contains("$@$") {
+        if line.utf8Contains(byte: UInt8(ascii: "$")) {
             // HTML filtering rules (`example.com$$script[...]`)
-            if let i = line.range(of: "$$") ?? line.range(of: "$@$"),
-               line[..<i.lowerBound].allSatisfy(Self.isDomainListChar) {
+            if let i = line.utf8Range(of: "$$") ?? line.utf8Range(of: "$@$"),
+               line.utf8[..<i.lowerBound].allSatisfy(Self.isDomainListByte) {
                 return .unsupported(reason: "html filtering")
             }
         }
-        guard let hashIdx = line.firstIndex(of: "#") else { return nil }
+        guard let hashIdx = line.utf8.firstIndex(of: UInt8(ascii: "#")) else { return nil }
         let domainPart = line[..<hashIdx]
         if domainPart.hasPrefix("[$") { return .unsupported(reason: "cosmetic modifiers") }
-        guard domainPart.allSatisfy(Self.isDomainListChar) else { return nil }
+        guard domainPart.utf8.allSatisfy(Self.isDomainListByte) else { return nil }
         guard let (marker, kind, isException) = Self.cosmeticMarker(in: line, at: hashIdx) else {
             return domainPart.isEmpty ? .ignored : nil
         }
-        let body = String(line[line.index(hashIdx, offsetBy: marker.count)...]).trimmingCharacters(in: .whitespaces)
+        let body = line[line.utf8.index(hashIdx, offsetBy: marker.utf8.count)...].trimmingWhitespace()
         guard !body.isEmpty || (kind == .hide && isException) else { return .unsupported(reason: "empty cosmetic body") }
 
-        let domainText = domainPart.split(separator: ",").filter { $0 != "*" }.joined(separator: ",")
+        let domainText = domainPart.utf8Contains(byte: UInt8(ascii: "*"))
+            ? domainPart.split(separator: ",").filter { $0 != "*" }.joined(separator: ",")
+            : String(domainPart)
         guard let domains = Domain.parseList(domainText, separator: ",") else {
             return .unsupported(reason: "cosmetic domain list")
         }
@@ -67,6 +79,9 @@ public struct RuleParser: Sendable {
         case .hide:
             return parseHide(body: body, domains: domains, isException: isException)
         case .procedural:
+            if let op = Self.unimplementedProceduralOperator(in: body) {
+                return .unsupported(reason: "procedural :\(op)")
+            }
             return .advanced(AdvancedRule(kind: .procedural, value: Self.normalizeSelector(body), domains: domains, isException: isException))
         case .css:
             guard body.contains("{"), body.hasSuffix("}") else { return .unsupported(reason: "ABP snippet") }
@@ -96,10 +111,14 @@ public struct RuleParser: Sendable {
         }
         if body.hasPrefix("^") { return .unsupported(reason: "html filtering") }
         if body.isEmpty { return .unsupported(reason: "empty selector") }
-        if let styleRange = body.range(of: ":style(", options: .backwards), body.hasSuffix(")") {
-            let selector = body[..<styleRange.lowerBound]
+        let styleRange = body.hasSuffix(")") && body.utf8Contains(":style(") ? body.range(of: ":style(", options: .backwards) : nil
+        let selectorBody = styleRange.map { body[..<$0.lowerBound] } ?? body[...]
+        if let op = Self.unimplementedProceduralOperator(in: selectorBody) {
+            return .unsupported(reason: "procedural :\(op)")
+        }
+        if let styleRange {
             let declarations = body[styleRange.upperBound...].dropLast()
-            let css = "\(selector) { \(declarations) }"
+            let css = "\(selectorBody) { \(declarations) }"
             if Self.containsUnsafeCSS(css) { return .unsupported(reason: "unsafe css") }
             return .advanced(AdvancedRule(kind: .css, value: css, domains: domains, isException: isException))
         }
@@ -107,24 +126,36 @@ public struct RuleParser: Sendable {
         if Self.isProcedural(selector) {
             return .advanced(AdvancedRule(kind: .procedural, value: selector, domains: domains, isException: isException))
         }
-        if selector.contains("{") || selector.contains("}") { return .unsupported(reason: "invalid selector") }
+        // Bytes, like CSS's own tokenizer: a brace followed by a combining mark is still a brace.
+        if selector.utf8Contains(byte: UInt8(ascii: "{")) || selector.utf8Contains(byte: UInt8(ascii: "}")) {
+            return .unsupported(reason: "invalid selector")
+        }
         return .cosmetic(CosmeticRule(selector: selector, domains: domains, isException: isException))
     }
 
-    static let proceduralPseudoClasses = [
+    static let proceduralPseudoClasses: [StaticString] = [
         ":has-text(", ":-abp-contains(", ":contains(", ":upward(", ":xpath(", ":matches-css(",
-        ":matches-css-before(", ":matches-css-after(", ":-abp-properties(", ":nth-ancestor(",
-        ":remove(", ":matches-attr(", ":matches-property(", ":min-text-length(", ":watch-attr(",
-        ":others(", ":if-not(", ":if(", ":matches-path(", ":-abp-has(", ":matches-media(",
+        ":matches-css-before(", ":matches-css-after(", ":nth-ancestor(",
+        ":remove(", ":matches-attr(", ":min-text-length(", ":watch-attr(",
+        ":if-not(", ":if(", ":matches-path(", ":-abp-has(", ":matches-media(",
     ]
 
+    private static let unimplementedProceduralPseudoClasses: [(name: String, needle: StaticString)] = [
+        ("others", ":others("), ("matches-property", ":matches-property("), ("-abp-properties", ":-abp-properties("),
+    ]
+
+    private static func unimplementedProceduralOperator(in selector: some StringProtocol) -> String? {
+        guard selector.utf8Contains(byte: UInt8(ascii: ":")) else { return nil }
+        return unimplementedProceduralPseudoClasses.first { selector.utf8Contains($0.needle) }?.name
+    }
+
     static func isProcedural(_ selector: String) -> Bool {
-        proceduralPseudoClasses.contains { selector.contains($0) }
+        selector.utf8Contains(byte: UInt8(ascii: ":")) && proceduralPseudoClasses.contains { selector.utf8Contains($0) }
     }
 
     /// `:-abp-has(` is standard `:has(` (supported natively since Safari 15.4).
     static func normalizeSelector(_ selector: String) -> String {
-        selector.replacingOccurrences(of: ":-abp-has(", with: ":has(")
+        selector.utf8Contains(":-abp-has(") ? selector.replacingOccurrences(of: ":-abp-has(", with: ":has(") : selector
     }
 
     static func containsUnsafeCSS(_ css: String) -> Bool {
@@ -214,16 +245,31 @@ public struct RuleParser: Sendable {
         "reason", "client", "dnstype", "dnsrewrite", "ctag",
     ]
 
-    private static func optionName(_ option: Substring) -> String {
-        var name = option.split(separator: "=", maxSplits: 1).first.map(String.init) ?? ""
-        if name.hasPrefix("~") { name.removeFirst() }
-        return name.lowercased()
+    // Options are split at ASCII delimiters (`$`, `,`, `=`, `~`) found by byte, as AdGuard's
+    // tokenizer does, so a delimiter followed by a combining mark still counts as a delimiter.
+
+    /// `a,b=c,~d` → [`a`, `b=c`, `~d`].
+    private static func optionList(_ text: Substring, omittingEmpty: Bool) -> [Substring] {
+        text.utf8.split(separator: UInt8(ascii: ","), omittingEmptySubsequences: omittingEmpty).map { Substring($0) }
+    }
+
+    /// `~Name=value` → (`name`, negated: true, `value`). The value is nil if absent or empty.
+    private static func splitOption(_ option: Substring) -> (name: String, negated: Bool, value: Substring?) {
+        var name = option, value: Substring?
+        if let equals = option.utf8.firstIndex(of: UInt8(ascii: "=")) {
+            name = option[..<equals]
+            let rest = option[option.utf8.index(after: equals)...]
+            value = rest.isEmpty ? nil : rest
+        }
+        let negated = name.utf8.first == UInt8(ascii: "~")
+        if negated { name = name[name.utf8.index(after: name.startIndex)...] }
+        return (name.lowercased(), negated, value)
     }
 
     private static func looksLikeOptions(_ text: Substring) -> Bool {
         guard !text.isEmpty else { return false }
-        return text.split(separator: ",", omittingEmptySubsequences: false).allSatisfy { opt in
-            let name = optionName(opt)
+        return optionList(text, omittingEmpty: false).allSatisfy { opt in
+            let name = splitOption(opt).name
             return supportedOptions.contains(name) || unsupportedOptions.contains(name)
         }
     }
@@ -231,12 +277,19 @@ public struct RuleParser: Sendable {
     /// Splits `pattern$options` at the last `$` that is followed by a valid options list.
     static func splitOptions(_ text: Substring) -> (Substring, Substring?) {
         var searchEnd = text.endIndex
-        while let dollar = text[..<searchEnd].lastIndex(of: "$") {
-            let options = text[text.index(after: dollar)...]
+        while let dollar = text.utf8[..<searchEnd].lastIndex(of: UInt8(ascii: "$")) {
+            let options = text[text.utf8.index(after: dollar)...]
             if looksLikeOptions(options) { return (text[..<dollar], options) }
             searchEnd = dollar
         }
         return (text, nil)
+    }
+
+    private static func containsWhitespace(_ text: String) -> Bool {
+        if text.isASCIIOnly {
+            return text.utf8.contains { $0 == UInt8(ascii: " ") || (0x09...0x0D).contains($0) }
+        }
+        return text.contains(where: \.isWhitespace)
     }
 
     private func parseNetwork(_ line: String) -> ParsedRule {
@@ -247,8 +300,8 @@ public struct RuleParser: Sendable {
 
         var rule = NetworkRule(pattern: String(patternPart))
         rule.isException = isException
-        if rule.pattern.contains(where: { $0.isWhitespace }) { return .unsupported(reason: "whitespace in pattern") }
-        if rule.pattern.count >= 2, rule.pattern.hasPrefix("/"), rule.pattern.hasSuffix("/") {
+        if Self.containsWhitespace(rule.pattern) { return .unsupported(reason: "whitespace in pattern") }
+        if rule.pattern.utf8.count >= 2, rule.pattern.hasPrefix("/"), rule.pattern.hasSuffix("/") {
             rule.isRegex = true
             rule.pattern = String(rule.pattern.dropFirst().dropLast())
         }
@@ -256,10 +309,8 @@ public struct RuleParser: Sendable {
         var scope: ExceptionScope = []
         var onlyIneffectiveOptions = false
         if let optionsPart {
-            for option in optionsPart.split(separator: ",") {
-                let negated = option.hasPrefix("~")
-                let name = Self.optionName(option)
-                let value = option.split(separator: "=", maxSplits: 1).dropFirst().first.map(String.init)
+            for option in Self.optionList(optionsPart, omittingEmpty: true) {
+                let (name, negated, value) = Self.splitOption(option)
                 if Self.unsupportedOptions.contains(name) { return .unsupported(reason: "$\(name)") }
                 if let type = Self.typeOptions[name] {
                     if negated { rule.excludedResourceTypes.insert(type) } else { rule.resourceTypes.insert(type) }
@@ -271,7 +322,7 @@ public struct RuleParser: Sendable {
                 case "match-case": rule.matchCase = !negated
                 case "important": rule.isImportant = true
                 case "domain", "from":
-                    guard let value, let constraint = Domain.parseList(value, separator: "|") else {
+                    guard let value, let constraint = Domain.parseList(String(value), separator: "|") else {
                         return .unsupported(reason: "$domain value")
                     }
                     rule.domains = constraint

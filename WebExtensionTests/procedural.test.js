@@ -51,6 +51,40 @@ test("procedural :has and :if-not", () => {
   const P = w.SieveProcedural;
   assert.deepEqual(ids(P.execute(P.parse("article:has(.label:has-text(Sponsored))"))), ["a1"]);
   assert.deepEqual(ids(P.execute(P.parse("article:if-not(.label:has-text(Sponsored))"))), ["a2"]);
+  assert.deepEqual(ids(P.execute(P.parse("article:has(.label:watch-attr(class))"))), ["a1", "a2"]);
+});
+
+test(":min-text-length, and an invalid threshold skips the whole rule", async () => {
+  const w = load(HTML);
+  const P = w.SieveProcedural;
+  assert.deepEqual(ids(P.execute(P.parse("article:min-text-length(15)"))), ["a1"]);
+  assert.deepEqual(ids(P.execute(P.parse("article:min-text-length(0)"))), ["a1", "a2"]);
+  assert.throws(() => P.parse("article:min-text-length(abc)"));
+  assert.throws(() => P.parse("article:min-text-length(\u0301 5)"));
+  assert.throws(() => P.parse("article:if-not(.label:has(p:min-text-length(x)))"));
+  // Inside :if-not, an invalid threshold must not turn into "matches everything", even when
+  // an earlier step matches nothing and the threshold is never reached.
+  P.run([
+    "article:if-not(:min-text-length(abc)):remove()",
+    "article:if-not(:min-text-length(\u03011))",
+    "article:if-not(.missing:has-text(x):min-text-length(\u03015)):remove()",
+  ]);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(w.document.querySelectorAll("article").length, 2);
+  assert.equal(w.document.querySelector("[data-sieve-hidden]"), null);
+});
+
+test("unknown operator steps match nothing", () => {
+  const w = load(HTML);
+  const rule = { prefix: "article", steps: [{ op: "unknown" }] };
+  assert.deepEqual(ids(w.SieveProcedural.execute(rule)), []);
+});
+
+test("unimplemented operators leave prefix matches visible", async () => {
+  const w = load(HTML);
+  w.SieveProcedural.run(["#a1:others()", "#a2:matches-property(foo)"]);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(w.document.querySelector("[data-sieve-hidden]"), null);
 });
 
 test(":xpath and :remove()", async () => {

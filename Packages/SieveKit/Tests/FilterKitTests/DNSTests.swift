@@ -30,6 +30,39 @@ final class DNSBlocklistTests: XCTestCase {
         XCTAssertTrue(list.isBlocked("plain-domain.io"))
     }
 
+    /// Non-ASCII lines take the string path, ASCII lines the byte path; both agree.
+    func testNonASCIILinesAndLineEndings() throws {
+        let lines = [
+            "\u{00A0}ads.example.org\u{3000}",  // Unicode spaces around an ASCII host: trimmed
+            "bücher.example",  // not an ASCII hostname: skipped
+            "||Track.Example.net^",
+            "0.0.0.0 x.example.com",
+        ]
+        var whole = DNSBlocklistBuilder()
+        whole.add(listText: lines.joined(separator: "\r\n"))
+        var byLine = DNSBlocklistBuilder()
+        for line in lines { byLine.add(line: line) }
+        XCTAssertEqual(whole.build(), byLine.build())
+        XCTAssertEqual(whole.skipped, 1)
+        let list = try DNSBlocklist(data: whole.build())
+        XCTAssertEqual(list.blockedCount, 3)
+        XCTAssertTrue(list.isBlocked("ads.example.org"))
+        XCTAssertTrue(list.isBlocked("track.example.net"))
+        XCTAssertTrue(list.isBlocked("x.example.com"))
+    }
+
+    /// `#` starts an inline comment only in hosts-file lines; in an adblock rule it's part of
+    /// the URL pattern, which then isn't a plain domain and is skipped.
+    func testHashInAdblockRuleIsNotAComment() throws {
+        var builder = DNSBlocklistBuilder()
+        builder.add(listText: "||example.com^#fragment\n||other.org^#\u{0301}x\n0.0.0.0 hosts.example.net # comment")
+        let list = try DNSBlocklist(data: builder.build())
+        XCTAssertFalse(list.isBlocked("example.com"))
+        XCTAssertFalse(list.isBlocked("other.org"))
+        XCTAssertTrue(list.isBlocked("hosts.example.net"))
+        XCTAssertEqual(builder.skipped, 2)
+    }
+
     func testRejectsCorruptData() {
         XCTAssertThrowsError(try DNSBlocklist(data: Data("nope".utf8)))
         var data = DNSBlocklistBuilder().build()

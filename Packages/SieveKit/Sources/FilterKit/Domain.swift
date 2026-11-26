@@ -3,9 +3,22 @@ import Foundation
 public enum Domain {
     /// Lowercases, trims whitespace and a trailing dot.
     public static func normalize(_ raw: String) -> String {
+        if raw.utf8.last != UInt8(ascii: "."), raw.utf8.allSatisfy(isNormalHostByte) { return raw }
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         while s.hasSuffix(".") { s.removeLast() }
         return s
+    }
+
+    /// Bytes that neither trimming nor lowercasing changes.
+    @inline(__always)
+    private static func isNormalHostByte(_ byte: UInt8) -> Bool {
+        switch byte {
+        case UInt8(ascii: "a")...UInt8(ascii: "z"), UInt8(ascii: "0")...UInt8(ascii: "9"),
+             UInt8(ascii: "."), UInt8(ascii: "-"), UInt8(ascii: "_"):
+            return true
+        default:
+            return false
+        }
     }
 
     /// ASCII hostname check: letters, digits, `-`, `_` and dots; no empty labels.
@@ -50,7 +63,7 @@ public enum Domain {
     public static func parseList(_ raw: String, separator: Character) -> DomainConstraint? {
         var constraint = DomainConstraint()
         for part in raw.split(separator: separator) {
-            var item = part.trimmingCharacters(in: .whitespaces)
+            var item = part.trimmingWhitespace()
             var negated = false
             if item.hasPrefix("~") { negated = true; item.removeFirst() }
             item = normalize(item)
