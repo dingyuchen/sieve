@@ -141,13 +141,13 @@ public struct FilterPipeline: Sendable {
     /// `||ads.example^$script,badfilter` disables `||ads.example^$script` in every list.
     static func collectBadfilters(_ sources: [FilterSource]) -> Set<String> {
         var result = Set<String>()
-        for source in sources where source.text.contains("badfilter") {
-            source.text.forEachLine { raw in
-                guard raw.utf8Contains("badfilter") else { return }
+        for source in sources {
+            // Only lines containing `badfilter` matter, so find those instead of reading every line.
+            for raw in source.text.linesContaining("badfilter") {
                 let line = raw.trimmingWhitespace()
-                guard let dollar = line.lastIndex(of: "$") else { return }
+                guard let dollar = line.lastIndex(of: "$") else { continue }
                 let options = line[line.index(after: dollar)...].split(separator: ",")
-                guard options.contains("badfilter") else { return }
+                guard options.contains("badfilter") else { continue }
                 let remaining = options.filter { $0 != "badfilter" }
                 let pattern = line[..<dollar]
                 result.insert(remaining.isEmpty ? String(pattern) : pattern + "$" + remaining.joined(separator: ","))

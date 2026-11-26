@@ -44,6 +44,25 @@ final class AdvancedRuleIndexTests: XCTestCase {
         XCTAssertEqual(m.css.count, 1)
         XCTAssertTrue(idx.match(host: "www.site.com", allowlist: ["site.com"]).isEmpty)
     }
+
+    /// The hand-written encoder writes what JSONEncoder writes with sorted keys, and decodes back.
+    func testEncodedMatchesJSONEncoder() throws {
+        let parser = RuleParser(trusted: true)
+        let lines = [
+            "site.com,~www.site.com##+js(set-constant, a\\, b, \"c\")", "#$#.a { content: \"/\\\" \u{1}\" }",
+            "a.com#@%#//scriptlet('abort-on-property-read', 'é😀')", "example.org#?#div:has-text(/ad\\s/)", "x.com#%#alert(1)\t",
+        ]
+        let rules = lines.compactMap { line -> AdvancedRule? in
+            guard case .advanced(let rule) = parser.parse(line) else { XCTFail(line); return nil }
+            return rule
+        }
+        let set = AdvancedRuleSet(rules: rules, cosmeticDisabledHosts: ["a.com", "b.org"], scriptsDisabledHosts: [])
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes, .sortedKeys]
+        XCTAssertEqual(String(decoding: try set.encoded(), as: UTF8.self), String(decoding: try encoder.encode(set), as: UTF8.self))
+        XCTAssertEqual(try AdvancedRuleSet.decode(set.encoded()).rules, rules)
+        XCTAssertEqual(try AdvancedRuleSet().encoded(), try encoder.encode(AdvancedRuleSet()))
+    }
 }
 
 final class FilterPipelineTests: XCTestCase {

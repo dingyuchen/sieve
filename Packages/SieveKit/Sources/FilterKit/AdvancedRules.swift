@@ -16,10 +16,42 @@ public struct AdvancedRuleSet: Codable, Sendable {
         self.scriptsDisabledHosts = scriptsDisabledHosts
     }
 
+    /// Compact JSON with sorted keys, so the same rules always give the same bytes: what
+    /// `JSONEncoder` with `[.withoutEscapingSlashes, .sortedKeys]` writes, but faster.
     public func encoded() throws -> Data {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.withoutEscapingSlashes]
-        return try encoder.encode(self)
+        var out: [UInt8] = []
+        out.reserveCapacity(rules.count * 160)
+        func strings(_ values: [String]) {
+            out.append(UInt8(ascii: "["))
+            for (i, value) in values.enumerated() {
+                if i > 0 { out.append(UInt8(ascii: ",")) }
+                JSONText.appendString(value, to: &out)
+            }
+            out.append(UInt8(ascii: "]"))
+        }
+        out.append(contentsOf: #"{"cosmeticDisabledHosts":"#.utf8)
+        strings(cosmeticDisabledHosts)
+        out.append(contentsOf: #","rules":["#.utf8)
+        for (i, rule) in rules.enumerated() {
+            if i > 0 { out.append(UInt8(ascii: ",")) }
+            out.append(contentsOf: #"{"args":"#.utf8)
+            strings(rule.args)
+            out.append(contentsOf: #","domains":{"exclude":"#.utf8)
+            strings(rule.domains.exclude)
+            out.append(contentsOf: #","include":"#.utf8)
+            strings(rule.domains.include)
+            out.append(contentsOf: #"},"isException":"#.utf8)
+            out.append(contentsOf: (rule.isException ? "true" : "false").utf8)
+            out.append(contentsOf: #","kind":"#.utf8)
+            JSONText.appendString(rule.kind.rawValue, to: &out)
+            out.append(contentsOf: #","value":"#.utf8)
+            JSONText.appendString(rule.value, to: &out)
+            out.append(UInt8(ascii: "}"))
+        }
+        out.append(contentsOf: #"],"scriptsDisabledHosts":"#.utf8)
+        strings(scriptsDisabledHosts)
+        out.append(UInt8(ascii: "}"))
+        return Data(out)
     }
 
     public static func decode(_ data: Data) throws -> AdvancedRuleSet {

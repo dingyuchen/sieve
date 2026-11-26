@@ -25,4 +25,18 @@ extension String {
         }
         if start < end { try body(self[start..<end]) }
     }
+
+    /// The lines (as `forEachLine` splits them) that contain the ASCII `needle`, each once.
+    func linesContaining(_ needle: StaticString) -> [Substring] {
+        var lines: [Substring] = []
+        var rest = self[...]
+        while let match = rest.utf8Range(of: needle) {
+            let isBreak = { (byte: UInt8) in byte == 0x0A || byte == 0x0D }
+            let start = utf8[..<match.lowerBound].lastIndex(where: isBreak).map { utf8.index(after: $0) } ?? startIndex
+            let end = utf8[match.upperBound...].firstIndex(where: isBreak) ?? endIndex
+            lines.append(self[start..<end])
+            rest = self[end...]
+        }
+        return lines
+    }
 }
