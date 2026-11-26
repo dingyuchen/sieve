@@ -8,6 +8,7 @@
 # device, so the others must run after it.
 # Needs: Xcode, XcodeGen, python3 (serves UITests/Site on localhost:8765).
 set -uo pipefail
+zmodload zsh/datetime
 
 UDID=${1:?usage: record-flows.sh <simulator-udid> [output-dir] [flow ...]}
 OUT=${2:-recordings}
@@ -32,28 +33,32 @@ OUT=${OUT:A}
 
 cd "$ROOT"
 xcodegen generate >/dev/null || { echo "xcodegen generate failed" >&2; exit 1; }
+SIMCTL=$(xcrun --find simctl) || exit 1
 
-boot() {
-  xcrun simctl boot "$UDID" 2>/dev/null
-  xcrun simctl bootstatus "$UDID" -b >/dev/null
-}
-
-# Heavy host load makes the simulator's Safari web processes crash; wait for it to settle.
+# bootstatus handles the simulator's boot and migration work. Give the host a
+# short window to recover CPU headroom after an erase. The one-minute load average can
+# stay high long after the host is ready, especially on a Mac with other simulators.
 wait_for_quiet_host() {
-  local cores=$(sysctl -n hw.ncpu)
-  for _ in {1..90}; do
-    (( $(sysctl -n vm.loadavg | awk '{print int($2)}') < cores )) && return
-    sleep 10
+  local deadline=$(( SECONDS + 60 ))
+  while (( SECONDS < deadline )); do
+    if LC_ALL=C top -l 2 -s 1 -n 0 | awk -F, '
+      /^CPU usage:/ { idle = $NF + 0 }
+      END { exit (idle < 20) }
+    '; then
+      return
+    fi
+    sleep 2
   done
+  echo "Host is still busy after 60s; starting the flow" >&2
 }
-
-xcrun simctl shutdown "$UDID" 2>/dev/null
-boot
 
 echo "Building…"
+phase_start=$SECONDS
 : >"$OUT/.build-start"
+# Optimize filter conversion while keeping Debug simulator features used by the tests.
 xcodebuild -project Sieve.xcodeproj -scheme SieveFlows -destination "id=$UDID" -derivedDataPath "$DERIVED" \
-  "${EXTRA[@]}" build-for-testing >"$OUT/build.log" 2>&1 || { echo "Build failed, see $OUT/build.log"; exit 1; }
+  SWIFT_OPTIMIZATION_LEVEL=-O "${EXTRA[@]}" build-for-testing >"$OUT/build.log" 2>&1 || { echo "Build failed, see $OUT/build.log"; exit 1; }
+echo "Built in $(( SECONDS - phase_start ))s"
 # The app under test's real identifier, from the app this build's test run uses
 # (XCODEBUILD_EXTRA may override SIEVE_BUNDLE_ID, the configuration or product paths).
 # Exactly one test run from this build; the tests below run from it too, so they and the
@@ -76,11 +81,12 @@ SERVER_LOG="$OUT/.server.log"
 python3 -I -u -m http.server "$TEST_PORT" --bind 127.0.0.1 --directory "$ROOT/UITests/Site" >"$SERVER_LOG" 2>&1 &
 SERVER=$!
 # One cleanup for every way out (including Ctrl-C or kill mid-flow): finalise a recording
-# in progress (SIGINT; xcrun forwards nothing, so signal simctl itself) and stop the server.
+# in progress (SIGINT sent directly to simctl) and stop the server.
 REC=
 stop_recorder() {
   [[ -n $REC ]] || return 0
-  pkill -INT -f "simctl io $UDID recordVideo"; wait $REC 2>/dev/null
+  kill -INT "$REC" 2>/dev/null
+  wait "$REC" 2>/dev/null
   REC=
 }
 cleanup() {
@@ -104,12 +110,10 @@ fi
 # A non-empty file isn't enough: a recorder that died mid-way leaves an unreadable one.
 movie_ok() { [[ -s $1 ]] && swift "$ROOT/scripts/check-movie.swift" "$1" >/dev/null 2>&1; }
 
-now() { python3 -c 'import time; print(f"{time.time():.3f}")'; }
-
 # Runs one XCUITest (Class/method), appending to the flow's log. Returns its exit status.
 run_test() {
   xcodebuild -xctestrun "$XCTESTRUN" -destination "id=$UDID" \
-    test-without-building -only-testing:"SieveUITests/$1" >>"$LOG" 2>&1
+    -parallel-testing-enabled NO test-without-building -only-testing:"SieveUITests/$1" >>"$LOG" 2>&1
 }
 
 # Reads text off the simulator screen with Vision (scripts/ocr.swift). Prints nothing
@@ -117,42 +121,61 @@ run_test() {
 screen_text() {
   local png="$OUT/.$FLOW.$1.png"
   rm -f "$png"
-  xcrun simctl io "$UDID" screenshot "$png" >/dev/null 2>&1 && [[ -s $png ]] || return 1
-  swift "$ROOT/scripts/ocr.swift" "$png" 2>/dev/null
+  "$SIMCTL" io "$UDID" screenshot "$png" >/dev/null 2>&1 && [[ -s $png ]] || return 1
+  swift "$ROOT/scripts/ocr.swift" "$png" 2>>"$LOG"
 }
 
-# Opens a URL in a freshly started Safari from the host and lets it load undisturbed.
-# (After a while the Simulator's Safari stops rendering pages; a restart fixes it and
-# also guarantees a real page load instead of refocusing an existing tab.)
-# Fails (and logs) if Safari never accepted the URL, so callers don't read a stale screen.
+# Restart Safari to guarantee a fresh load and recover from web process crashes.
+# A successful openurl means Safari accepted the URL; page readiness is checked separately.
 open_page() {
-  xcrun simctl terminate "$UDID" com.apple.mobilesafari 2>/dev/null
-  sleep 1
+  "$SIMCTL" terminate "$UDID" com.apple.mobilesafari 2>/dev/null
   local attempt
   for attempt in 1 2 3; do
-    if xcrun simctl openurl "$UDID" "$1" 2>/dev/null; then
-      sleep "${2:-35}"
+    if "$SIMCTL" openurl "$UDID" "$1" 2>/dev/null; then
       return 0
     fi
-    sleep 5
+    if (( attempt < 3 )); then sleep 5; fi
   done
   echo "error: -[realworld] : could not open $1" >>"$LOG"
   return 1
 }
 
-# Runs an open command, then reads the screen into variable <var>; empty on any failure.
-read_page() {  # read_page <var> <screenshot-name> <open command...>
-  local _var=$1 _name=$2 _text=
-  shift 2
-  "$@" && _text=$(screen_text "$_name")
-  : ${(P)_var::=$_text}
+article_visible() {
+  local text=$1 marker=$2
+  local blocker='cookie|consent|accept all|reject all|privacy (choices|settings)|can.t open the page|cannot open the page|not connected to the internet|server stopped responding|a problem repeatedly occurred'
+  (( $(wc -w <<<"$text") > 20 )) && grep -qE "$marker" <<<"$text" && ! grep -qiE "$blocker" <<<"$text"
+}
+
+# Let the article appear on two consecutive captures so a late consent wall or
+# a Safari error can replace the first render. Keep the original load budget.
+read_article() {
+  local url=$1 marker=$2 name=$3 text= deadline visible=0
+  open_page "$url" || return 1
+  deadline=$(( SECONDS + 30 ))
+  while true; do
+    sleep 3
+    text=$(screen_text "$name")
+    if article_visible "$text" "$marker"; then
+      if (( visible )); then break; fi
+      visible=1
+    else
+      visible=0
+    fi
+    if (( SECONDS >= deadline )); then break; fi
+  done
+  print -r -- "$text"
 }
 
 # A fresh load of adblock-tester.com (new query string, so Safari doesn't just refocus the
 # tab), scrolled by a text fragment to the static text right under the final score.
 TESTER_URL='https://adblock-tester.com/?run=%s#:~:text=Want%%20a%%20stronger%%20result'
-RUN=0
-open_tester() { (( RUN++ )); open_page "$(printf "$TESTER_URL" "$RUN$(date +%s)")"; }
+read_tester_score() {
+  local name=$1
+  open_page "$(printf "$TESTER_URL" "$EPOCHREALTIME")" || return 1
+  # The score can appear before the site's network checks finish.
+  sleep 35
+  score_of "$(screen_text "$name")"
+}
 
 score_of() { grep -oE '[0-9]+ points out of 100' <<<"$1" | head -1 | cut -d' ' -f1; }
 
@@ -164,16 +187,16 @@ crash_count() { ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -c '^com.
 
 run_realworld() {
   local ok=0 text on off back base c0
-  read_page text tester-on open_tester; on=$(score_of "$text")
+  on=$(read_tester_score tester-on)
   echo "REALWORLD adblock-tester.com score with Sieve: ${on:-none}" | tee -a "$LOG"
 
   run_test RealWorldSteps/testAllowlistTester || ok=1
   c0=$(crash_count)
-  read_page text tester-off open_tester; off=$(score_of "$text")
+  off=$(read_tester_score tester-off)
   echo "REALWORLD adblock-tester.com score with Sieve off for the site: ${off:-none} (WebContent crashes: $(( $(crash_count) - c0 )))" | tee -a "$LOG"
 
   run_test RealWorldSteps/testRemoveTesterFromAllowlist || ok=1
-  read_page text tester-back open_tester; back=$(score_of "$text")
+  back=$(read_tester_score tester-back)
   echo "REALWORLD adblock-tester.com score with Sieve back on: ${back:-none}" | tee -a "$LOG"
 
   # Everyday sites still load and render with Sieve on: enough text, the page's own
@@ -182,26 +205,23 @@ run_realworld() {
   # just a headline, with no fixed text to look for, so it relies on the other checks.
   # BBC's boxed logo often defeats OCR (read as "в в С"), so its stories' timestamps count too.
   local site url marker words
-  local blocker='cookie|consent|accept all|reject all|privacy (choices|settings)|can.t open the page|cannot open the page|not connected to the internet|server stopped responding|a problem repeatedly occurred'
   for site in "https://www.bbc.com/news|BBC|NEWS|[0-9]+ (min|hr|hour|day)s? ago" "https://edition.cnn.com/|." "https://en.wikipedia.org/wiki/Main_Page|Welcome to Wikipedia|free encyclopedia"; do
     url=${site%%|*} marker=${site#*|}
     c0=$(crash_count)
-    read_page text "$(cut -d/ -f3 <<<"$url")" open_page "$url" 30
+    text=$(read_article "$url" "$marker" "$(cut -d/ -f3 <<<"$url")")
     words=$(wc -w <<<"$text" | tr -d ' ')
     echo "REALWORLD $url rendered $words words on screen (WebContent crashes: $(( $(crash_count) - c0 )))" | tee -a "$LOG"
-    if (( words <= 20 )) || ! grep -qE "$marker" <<<"$text"; then
-      echo "error: -[realworld] : $url did not render its content" >>"$LOG"; ok=1
-    elif grep -qiE "$blocker" <<<"$text"; then
-      echo "error: -[realworld] : $url showed a consent or error screen instead of its content" >>"$LOG"; ok=1
+    if ! article_visible "$text" "$marker"; then
+      echo "error: -[realworld] : $url did not render its content (see the screenshot in $OUT)" >>"$LOG"; ok=1
     fi
   done
 
   # Baseline: the same page with Sieve removed entirely (last flow, so this is safe).
-  if ! xcrun simctl uninstall "$UDID" "$BUNDLE_ID"; then
+  if ! "$SIMCTL" uninstall "$UDID" "$BUNDLE_ID"; then
     echo "error: -[realworld] : could not uninstall Sieve, so there's no baseline" >>"$LOG"
     return 1
   fi
-  read_page text tester-none open_tester; base=$(score_of "$text")
+  base=$(read_tester_score tester-none)
   echo "REALWORLD adblock-tester.com score without Sieve installed: ${base:-none}" | tee -a "$LOG"
 
   # Every tester state needs a score; a missing one means the page or OCR failed.
@@ -221,33 +241,43 @@ flow_exit_code=0  # (`status` is a read-only special parameter in zsh)
 for FLOW in "${FLOWS[@]}"; do
   LOG="$OUT/$FLOW.log"
   : >"$LOG"
+  echo "$FLOW: preparing simulator…"
+  phase_start=$SECONDS
   # Fresh boot per flow (state persists): after long automated sessions the simulator's
   # Safari starts failing to launch pages or crashing its web processes.
-  xcrun simctl shutdown "$UDID" 2>/dev/null
+  "$SIMCTL" shutdown "$UDID" 2>/dev/null
   if [[ $FLOW == test01_* ]]; then
     # A new user: Safari keeps extension switches across reinstalls, so erase the device.
-    xcrun simctl erase "$UDID" || { echo "Could not erase the simulator; onboarding needs a fresh device" >&2; exit 1; }
-    boot
-    wait_for_quiet_host  # first boot compiles shaders and indexes for minutes
-  else
-    boot
+    "$SIMCTL" erase "$UDID" || { echo "Could not erase the simulator; onboarding needs a fresh device" >&2; exit 1; }
   fi
+  "$SIMCTL" bootstatus "$UDID" -b >>"$LOG" 2>&1 || { echo "Simulator boot failed, see $LOG" >&2; exit 1; }
+  if [[ $FLOW == test01_* ]]; then wait_for_quiet_host; fi
+  echo "$FLOW: simulator ready in $(( SECONDS - phase_start ))s"
 
   raw="$OUT/.$FLOW.raw.mp4"
+  recorder_log="$OUT/.$FLOW.rec.log"
   rm -f "$raw" "$OUT/$FLOW.mp4"
-  xcrun simctl io "$UDID" recordVideo --codec=h264 --force "$raw" 2>"$OUT/.$FLOW.rec.log" &
+  "$SIMCTL" io "$UDID" recordVideo --codec=h264 --force "$raw" 2>"$recorder_log" &
   REC=$!
-  sleep 1.5
-  if ! kill -0 $REC 2>/dev/null; then
-    echo "$FLOW: recorder failed to start (reboot the simulator if a recording is stuck):"; cat "$OUT/.$FLOW.rec.log"; exit 1
-  fi
-  rec_start=$(now)
+  deadline=$(( SECONDS + 15 ))
+  until grep -q 'Recording started' "$recorder_log" 2>/dev/null; do
+    if ! kill -0 "$REC" 2>/dev/null || (( SECONDS >= deadline )); then
+      echo "$FLOW: recorder failed to start:"
+      cat "$recorder_log"
+      exit 1
+    fi
+    sleep 0.1
+  done
+  rec_start=$EPOCHREALTIME
+  phase_start=$SECONDS
   if [[ $FLOW == realworld ]]; then
     run_realworld
   else
     run_test "SieveFlowTests/$FLOW"
   fi
   if (( $? == 0 )); then result=PASSED; else result=FAILED; flow_exit_code=1; fi
+  test_seconds=$(( SECONDS - phase_start ))
+  phase_start=$SECONDS
   sleep 1
   stop_recorder
 
@@ -255,11 +285,16 @@ for FLOW in "${FLOWS[@]}"; do
   offset=0
   if [[ $FLOW != realworld ]]; then
     started=$(grep -m1 "Test Suite 'Selected tests' started at" "$LOG" | sed -E "s/.*started at ([0-9-]+ [0-9:]+\.[0-9]+).*/\1/")
-    [[ -n $started ]] && offset=$(python3 -c "import datetime as d; s=d.datetime.strptime('$started','%Y-%m-%d %H:%M:%S.%f').timestamp(); print(max(0, s-$rec_start-0.5))")
+    if [[ -n $started ]]; then
+      offset=$(python3 -c 'import datetime, sys
+started = datetime.datetime.strptime(sys.argv[1], "%Y-%m-%d %H:%M:%S.%f").timestamp()
+print(max(0, started - float(sys.argv[2]) - 0.5))' "$started" "$rec_start") || offset=0
+    fi
   fi
   # Each candidate is checked once: the trimmed movie, else the untrimmed one.
   recorded=0
-  if avconvert --source "$raw" --preset PresetHighestQuality --output "$OUT/$FLOW.mp4" --start "$offset" --replace >/dev/null 2>&1 \
+  if (( offset > 0 )) \
+      && avconvert --source "$raw" --preset PresetPassthrough --output "$OUT/$FLOW.mp4" --start "$offset" --replace >>"$recorder_log" 2>&1 \
       && movie_ok "$OUT/$FLOW.mp4"; then
     rm -f "$raw"; recorded=1
   elif mv -f "$raw" "$OUT/$FLOW.mp4" 2>/dev/null && movie_ok "$OUT/$FLOW.mp4"; then
@@ -269,7 +304,7 @@ for FLOW in "${FLOWS[@]}"; do
     echo "error: -[$FLOW] : no playable recording was produced (see $OUT/.$FLOW.rec.log)" >>"$LOG"
     result="FAILED (no recording)"; flow_exit_code=1
   fi
-  echo "$FLOW: $result  → $OUT/$FLOW.mp4"
+  echo "$FLOW: $result (test ${test_seconds}s, movie $(( SECONDS - phase_start ))s) → $OUT/$FLOW.mp4"
   grep -E "error: -\[" "$LOG" | sed -E 's/.*error: -\[[^]]+\] : /    ✗ /'
 done
 exit $flow_exit_code

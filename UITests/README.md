@@ -28,7 +28,13 @@ scripts/record-flows.sh <simulator-udid> recordings test03_MyRules realworld
 
 The script builds, serves `Site/` on `http://localhost:8765`, reboots the simulator before
 each flow (erases it before `test01`), records with `simctl io recordVideo`, and writes
-`recordings/<flow>.mp4` plus a log. It exits non-zero if any flow fails. Set `SIEVE_TEST_PORT` to use a different port.
+`recordings/<flow>.mp4` plus a log. It reports build, simulator, test and movie timings
+and exits non-zero if any flow fails. Set `SIEVE_TEST_PORT` to use a different port.
+
+The script builds with Swift optimization enabled and retains Debug features for the
+simulator-only tests. Set `XCODEBUILD_EXTRA="SWIFT_OPTIMIZATION_LEVEL=-Onone"` to record an
+unoptimized build. Safari still compiles the real rules, so applying filters and editing
+the allowlist can take minutes on a busy host.
 
 ## Simulator caveats
 

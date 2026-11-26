@@ -145,11 +145,14 @@ final class SieveFlowTests: XCTestCase {
         }
         url.typeText(testSite + "/custom-list.txt"); pause(1)
         XCTAssertTrue(add.isEnabled, "Add should enable for a valid URL")
-        app.buttons["Safari · Ads"].firstMatch.tap(); pause(0.8)
+        // Keep the custom-list edit on a separate blocker so applying it doesn't
+        // recompile the large Ads shard with EasyList enabled.
+        app.buttons["Safari · Annoyances"].firstMatch.tap(); pause(0.8)
         add.tap()
         pause()
         let custom = app.switches.matching(NSPredicate(format: "label BEGINSWITH 'Sieve test list'")).firstMatch
-        waitFor(custom, timeout: 5, "Custom list did not appear under Ads")
+        for _ in 0..<4 where !custom.isHittable { app.swipeUp() }
+        waitFor(custom, timeout: 5, "Custom list did not appear under Annoyances")
         waitFor(app.buttons["Apply changes"]).tap()
         sieve.waitForUpdateToFinish(self)
         pause()
@@ -170,6 +173,7 @@ final class SieveFlowTests: XCTestCase {
         pause()
         XCTAssertFalse(custom.exists, "Custom list should be deleted")
         // Built-in lists cannot be deleted.
+        for _ in 0..<4 where !easyListRow.isHittable { app.swipeDown() }
         easyListRow.swipeLeft(); pause(0.8)
         XCTAssertFalse(app.buttons["Delete"].exists, "Built-in lists should not offer Delete")
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2)).tap()
@@ -288,7 +292,7 @@ final class SieveFlowTests: XCTestCase {
         pause(1.5)
         safari.app.buttons["Turn off on this site"].tap()
         var t0 = Date()
-        waitFor(safari.app.staticTexts["Protection is off for this site"], timeout: 300, "Popup did not confirm the site is off")
+        guard safari.waitForPopupConfirmation("Protection is off for this site") else { return }
         print("TIMING popup turn off → confirmed in \(Int(Date().timeIntervalSince(t0)))s")
         pause(1.5)
         safari.closePopup()
@@ -308,7 +312,7 @@ final class SieveFlowTests: XCTestCase {
         pause(1.5)
         safari.app.buttons["Turn protection back on"].tap()
         t0 = Date()
-        waitFor(safari.app.staticTexts["Protection is on"], timeout: 300, "Popup did not confirm protection is back on")
+        guard safari.waitForPopupConfirmation("Protection is on") else { return }
         print("TIMING popup turn on → confirmed in \(Int(Date().timeIntervalSince(t0)))s")
         pause(1.5)
         safari.closePopup()
