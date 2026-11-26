@@ -75,7 +75,7 @@ public struct FilterUpdater: FilterCompiling {
     private enum DownloadOutcome: Sendable {
         case downloaded(Data, DownloadRecord)
         case notModified(DownloadRecord)
-        case failed(String)
+        case failed(String, repairingCache: Bool)
     }
 
     /// Downloads enabled lists concurrently. Returns per-list errors (nil on success).
@@ -104,10 +104,10 @@ public struct FilterUpdater: FilterCompiling {
                                                     sourceURL: list.url)
                         return (list.id, .downloaded(data, record))
                     case .notModified:
-                        guard let record else { return (list.id, .failed("HTTP 304 without matching cached text")) }
+                        guard let record else { return (list.id, .failed("HTTP 304 without matching cached text", repairingCache: true)) }
                         return (list.id, .notModified(record))
                     case .failed(let error):
-                        return (list.id, .failed(error))
+                        return (list.id, .failed(error, repairingCache: record == nil))
                     }
                 }
             }
@@ -123,7 +123,8 @@ public struct FilterUpdater: FilterCompiling {
                 for list in enabled {
                     let id = list.id
                     guard let result = results[id] else { continue }
-                    var record = records[id]?.matching(list) ?? DownloadRecord(sourceURL: list.url)
+                    let previous = records[id]
+                    var record = previous?.matching(list) ?? DownloadRecord(sourceURL: list.url)
                     switch result {
                     case .downloaded(let data, let fetched):
                         do {
@@ -133,6 +134,7 @@ public struct FilterUpdater: FilterCompiling {
                         } catch {
                             record.lastAttempt = now
                             record.lastError = error.localizedDescription
+                            record.lastAttemptWasCacheRepair = cachedText(for: list, record: record) == nil ? true : nil
                             errors[id] = error.localizedDescription
                         }
                     case .notModified(let checked):
@@ -143,18 +145,21 @@ public struct FilterUpdater: FilterCompiling {
                         record.date = now
                         record.lastAttempt = now
                         record.lastError = nil
+                        record.lastAttemptWasCacheRepair = nil
                         errors[id] = .some(nil)
-                    case .failed(let error):
+                    case .failed(let error, let repairingCache):
                         record.lastAttempt = now
                         record.lastError = error
+                        record.lastAttemptWasCacheRepair = repairingCache ? true : nil
                         errors[id] = error
                     }
+                    record.wasEnabledLegacyDNSList = previous?.wasEnabledLegacyDNSList
                     records[id] = record
                 }
             }
         } catch {
             for (id, result) in results {
-                if case .failed(let message) = result {
+                if case .failed(let message, _) = result {
                     errors[id] = message
                 } else {
                     errors[id] = error.localizedDescription
