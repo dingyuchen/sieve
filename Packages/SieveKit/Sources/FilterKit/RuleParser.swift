@@ -67,6 +67,9 @@ public struct RuleParser: Sendable {
         case .hide:
             return parseHide(body: body, domains: domains, isException: isException)
         case .procedural:
+            if let op = Self.unimplementedProceduralOperator(in: body) {
+                return .unsupported(reason: "procedural :\(op)")
+            }
             return .advanced(AdvancedRule(kind: .procedural, value: Self.normalizeSelector(body), domains: domains, isException: isException))
         case .css:
             guard body.contains("{"), body.hasSuffix("}") else { return .unsupported(reason: "ABP snippet") }
@@ -96,10 +99,14 @@ public struct RuleParser: Sendable {
         }
         if body.hasPrefix("^") { return .unsupported(reason: "html filtering") }
         if body.isEmpty { return .unsupported(reason: "empty selector") }
-        if let styleRange = body.range(of: ":style(", options: .backwards), body.hasSuffix(")") {
-            let selector = body[..<styleRange.lowerBound]
+        let styleRange = body.hasSuffix(")") ? body.range(of: ":style(", options: .backwards) : nil
+        let selectorBody = styleRange.map { body[..<$0.lowerBound] } ?? body[...]
+        if let op = Self.unimplementedProceduralOperator(in: selectorBody) {
+            return .unsupported(reason: "procedural :\(op)")
+        }
+        if let styleRange {
             let declarations = body[styleRange.upperBound...].dropLast()
-            let css = "\(selector) { \(declarations) }"
+            let css = "\(selectorBody) { \(declarations) }"
             if Self.containsUnsafeCSS(css) { return .unsupported(reason: "unsafe css") }
             return .advanced(AdvancedRule(kind: .css, value: css, domains: domains, isException: isException))
         }
@@ -113,10 +120,16 @@ public struct RuleParser: Sendable {
 
     static let proceduralPseudoClasses = [
         ":has-text(", ":-abp-contains(", ":contains(", ":upward(", ":xpath(", ":matches-css(",
-        ":matches-css-before(", ":matches-css-after(", ":-abp-properties(", ":nth-ancestor(",
-        ":remove(", ":matches-attr(", ":matches-property(", ":min-text-length(", ":watch-attr(",
-        ":others(", ":if-not(", ":if(", ":matches-path(", ":-abp-has(", ":matches-media(",
+        ":matches-css-before(", ":matches-css-after(", ":nth-ancestor(",
+        ":remove(", ":matches-attr(", ":min-text-length(", ":watch-attr(",
+        ":if-not(", ":if(", ":matches-path(", ":-abp-has(", ":matches-media(",
     ]
+
+    private static let unimplementedProceduralPseudoClasses = ["others", "matches-property", "-abp-properties"]
+
+    private static func unimplementedProceduralOperator(in selector: some StringProtocol) -> String? {
+        unimplementedProceduralPseudoClasses.first { selector.contains(":\($0)(") }
+    }
 
     static func isProcedural(_ selector: String) -> Bool {
         proceduralPseudoClasses.contains { selector.contains($0) }

@@ -51,6 +51,20 @@ test("procedural :has and :if-not", () => {
   const P = w.SieveProcedural;
   assert.deepEqual(ids(P.execute(P.parse("article:has(.label:has-text(Sponsored))"))), ["a1"]);
   assert.deepEqual(ids(P.execute(P.parse("article:if-not(.label:has-text(Sponsored))"))), ["a2"]);
+  assert.deepEqual(ids(P.execute(P.parse("article:has(.label:watch-attr(class))"))), ["a1", "a2"]);
+});
+
+test("unknown operator steps match nothing", () => {
+  const w = load(HTML);
+  const rule = { prefix: "article", steps: [{ op: "unknown" }] };
+  assert.deepEqual(ids(w.SieveProcedural.execute(rule)), []);
+});
+
+test("unimplemented operators leave prefix matches visible", async () => {
+  const w = load(HTML);
+  w.SieveProcedural.run(["#a1:others()", "#a2:matches-property(foo)"]);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(w.document.querySelector("[data-sieve-hidden]"), null);
 });
 
 test(":xpath and :remove()", async () => {

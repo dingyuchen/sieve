@@ -302,6 +302,7 @@ final class AppModel: ObservableObject {
             advancedRuleCount: result.advancedRuleCount,
             dnsDomainCount: result.dnsDomainCount,
             unsupportedCount: result.stats.unsupported,
+            truncatedCount: result.truncatedCount,
             reloadErrors: [:]
         )
         do {
@@ -631,23 +632,23 @@ final class AppModel: ObservableObject {
         let domain = SieveSettings.allowlistDomain(for: raw)
         guard Domain.isValidHostname(domain) else { return false }
         // Against the stored list (the popup may have changed it), and idempotent.
-        return editAllowlist { if !$0.contains(domain) { $0.append(domain); $0.sort() } }
+        return editAllowlist { $0.setAllowlisted(raw, true) }
     }
 
     func removeFromAllowlist(at offsets: IndexSet) {
         let domains = Set(offsets.map { settings.allowlist[$0] })
-        editAllowlist { $0.removeAll(where: domains.contains) }
+        editAllowlist { $0.allowlist.removeAll(where: domains.contains) }
     }
 
     /// Applies an allowlist edit to the stored list only if it's saved (otherwise the app
     /// would show a list Safari and the DNS tunnel don't use), then reloads Safari; the
     /// tunnel reads it live.
     @discardableResult
-    private func editAllowlist(_ edit: (inout [String]) -> Void) -> Bool {
+    private func editAllowlist(_ edit: (inout SieveSettings) -> Void) -> Bool {
         var changed = false
         guard persist({ settings in
             let before = settings.allowlist
-            edit(&settings.allowlist)
+            edit(&settings)
             changed = settings.allowlist != before
         }) else { return false }
         if changed { scheduleAllowlistReload() }

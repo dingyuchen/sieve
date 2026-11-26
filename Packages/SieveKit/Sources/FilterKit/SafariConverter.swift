@@ -112,7 +112,7 @@ public struct SafariConverter: Sendable {
         var trigger = ContentBlockerRule.Trigger(urlFilter: urlFilter)
         if rule.matchCase { trigger.urlFilterIsCaseSensitive = true }
         if let third = rule.thirdParty { trigger.loadType = [third ? "third-party" : "first-party"] }
-        guard applyDomains(rule.domains, to: &trigger) else { return nil }
+        applyDomains(rule.domains, to: &trigger)
         guard applyResourceTypes(rule, to: &trigger) else { return nil }
         let action: ContentBlockerRule.Action.Kind = rule.isException ? .ignorePreviousRules : .block
         return ContentBlockerRule(trigger: trigger, action: .init(type: action))
@@ -145,7 +145,7 @@ public struct SafariConverter: Sendable {
         return converted
     }
 
-    private func applyDomains(_ domains: DomainConstraint, to trigger: inout ContentBlockerRule.Trigger) -> Bool {
+    private func applyDomains(_ domains: DomainConstraint, to trigger: inout ContentBlockerRule.Trigger) {
         // Safari cannot combine if-domain and unless-domain. Including only the
         // permitted domains is the closest approximation (and what AdGuard does).
         if !domains.include.isEmpty {
@@ -153,7 +153,6 @@ public struct SafariConverter: Sendable {
         } else if !domains.exclude.isEmpty {
             trigger.unlessDomain = ContentBlockerRule.safariDomains(domains.exclude)
         }
-        return true
     }
 
     /// Resource types WebKit accepts on every iOS version we support (17+).

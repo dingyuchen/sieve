@@ -90,13 +90,8 @@ public struct LoadLedger: Sendable {
             _ = try FileManager.default.attributesOfItem(atPath: paths.shard(shard).path)
             return false
         } catch {
-            return Self.isNoSuchFile(error)
+            return error.isNoSuchFile
         }
-    }
-
-    static func isNoSuchFile(_ error: Error) -> Bool {
-        guard let error = error as? CocoaError else { return false }
-        return error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile
     }
 
     /// Called under the shard's lock just before asking Safari to reload it. Safari may apply
@@ -243,7 +238,7 @@ public struct LoadLedger: Sendable {
         do {
             data = try Data(contentsOf: url)
         } catch {
-            if isNoSuchFile(error) { return [:] }
+            if error.isNoSuchFile { return [:] }
             throw UnreadableError(underlying: error)
         }
         do {

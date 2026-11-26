@@ -204,7 +204,7 @@ Ad hoc builds don't need Developer Mode turned on. Use any of these methods:
 ## Testing
 
 ```sh
-# Core logic (43 FilterKit + 6 SieveShared tests; includes a WebKit compile check)
+# Core logic: FilterKit and SieveShared XCTest suites (includes a WebKit compile check)
 cd Packages/SieveKit && swift test
 
 # Web extension scripts
@@ -233,7 +233,7 @@ During development these checks passed:
 These are the same limits AdGuard and 1Blocker face on iOS:
 
 - **Content blockers work only in Safari and `SFSafariViewController`.** Other apps get only DNS-level, domain-level blocking.
-- **Safari can't express some rules.** Rules using `$redirect`, `$removeparam`, `$csp`, HTML filtering, `example.*` domains, or regexes with `|` or `{n}` are skipped and counted in the app as "Unsupported". Where a rule has both `domain=a.com|~b.a.com`, only the included domain is kept.
+- **Safari can't express some rules.** Rules using `$redirect`, `$removeparam`, `$csp`, HTML filtering, `example.*` domains, or regexes with `|` or `{n}` are skipped and counted in the app as "Unsupported". Procedural rules using `:others()`, `:matches-property()`, or `:-abp-properties()` are skipped and counted the same way, because Sieve Advanced doesn't implement them. Where a rule has both `domain=a.com|~b.a.com`, only the included domain is kept.
 - **Scriptlets may run late.** They come from a native round-trip and are injected as an inline `<script>`. They can start after a page's own scripts, and pages with a strict CSP can block them. A per-host cache in the background script reduces the delay.
 - **The DNS tunnel takes the device's single VPN slot.** It blocks whole domains only, so it can't remove first-party ads such as YouTube or Instagram ads. In Split-Tunnel mode, iOS may fall back to system DNS if the tunnel answers slowly.
 - **Updates have to compile within time limits.** iOS gives background refresh only a short time, and Safari can take several seconds per blocker to compile a large shard.

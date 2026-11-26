@@ -77,6 +77,16 @@ final class RuleParserTests: XCTestCase {
                        .advanced(AdvancedRule(kind: .procedural, value: "div:has-text(Sponsored)", domains: .init(include: ["example.com"]))))
         XCTAssertEqual(parser.parse("example.com#?#.post:-abp-contains(Ad)"),
                        .advanced(AdvancedRule(kind: .procedural, value: ".post:-abp-contains(Ad)", domains: .init(include: ["example.com"]))))
+        XCTAssertEqual(parser.parse("##.x:watch-attr(class)"),
+                       .advanced(AdvancedRule(kind: .procedural, value: ".x:watch-attr(class)")))
+    }
+
+    func testUnimplementedProceduralOperatorsAreUnsupported() {
+        XCTAssertEqual(parser.parse("example.com##div:others()"), .unsupported(reason: "procedural :others"))
+        XCTAssertEqual(parser.parse("##.x:matches-property(foo)"), .unsupported(reason: "procedural :matches-property"))
+        XCTAssertEqual(parser.parse("##.x:-abp-properties(width:300px)"), .unsupported(reason: "procedural :-abp-properties"))
+        XCTAssertEqual(parser.parse("example.com#@#div:others()"), .unsupported(reason: "procedural :others"))
+        XCTAssertEqual(parser.parse("example.com#?#div:others()"), .unsupported(reason: "procedural :others"))
     }
 
     func testCSSInjection() {

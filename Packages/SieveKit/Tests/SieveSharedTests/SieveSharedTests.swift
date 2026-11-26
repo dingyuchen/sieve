@@ -79,12 +79,12 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(loaded.lists.count, FilterCatalog.defaults.count, "new catalog lists are merged back in")
     }
 
-    func testAllowlistToggle() {
+    func testSetAllowlisted() {
         var settings = SieveSettings()
-        XCTAssertTrue(settings.toggleAllowlist("WWW.Example.com"))
+        XCTAssertTrue(settings.setAllowlisted("WWW.Example.com", true))
         XCTAssertEqual(settings.allowlist, ["example.com"])
         XCTAssertTrue(settings.isAllowlisted("shop.example.com"))
-        XCTAssertFalse(settings.toggleAllowlist("example.com"))
+        XCTAssertFalse(settings.setAllowlisted("example.com", false))
         XCTAssertTrue(settings.allowlist.isEmpty)
         // Setting a state is idempotent (a stale popup can't flip it the wrong way).
         XCTAssertTrue(settings.setAllowlisted("www.example.com", true))
@@ -144,6 +144,18 @@ final class SettingsTests: XCTestCase {
         XCTAssertTrue(String(decoding: try Data(contentsOf: paths.shard(.custom)), as: UTF8.self).contains("confirmed"))
     }
 
+    func testConversionSummaryDecodesWithoutTruncatedCount() throws {
+        let json = """
+        {"date":0,"ruleCounts":{},"advancedRuleCount":0,"dnsDomainCount":0,"unsupportedCount":0,"reloadErrors":{}}
+        """
+        var summary = try JSONDecoder().decode(ConversionSummary.self, from: Data(json.utf8))
+        XCTAssertNil(summary.truncatedCount)
+
+        summary.truncatedCount = 3
+        let encoded = try JSONEncoder().encode(summary)
+        XCTAssertEqual(try JSONDecoder().decode(ConversionSummary.self, from: encoded).truncatedCount, 3)
+    }
+
     func testRecordReloadsClearsConfirmedAndKeepsFailures() {
         struct Interrupted: Error {}
         var summary = ConversionSummary(date: Date(), ruleCounts: [:], advancedRuleCount: 0, dnsDomainCount: 0,
@@ -159,7 +171,7 @@ final class SettingsTests: XCTestCase {
     func testApplyingOutcomeKeepsOtherAndNewerFailures() {
         struct Failed: Error {}
         let start = ConversionSummary(date: Date(), ruleCounts: [:], advancedRuleCount: 0, dnsDomainCount: 0,
-                                      unsupportedCount: 0, reloadErrors: ["custom": "interrupted"])
+                                      unsupportedCount: 0, truncatedCount: 2, reloadErrors: ["custom": "interrupted"])
         // A retry of Custom succeeds...
         var outcome = start
         outcome.recordReloads(attempted: [.custom], failures: [])
@@ -178,11 +190,12 @@ final class SettingsTests: XCTestCase {
         var popup = start
         popup.recordReloads(attempted: BlockerShard.allCases, failures: [(.social, Failed())])
         let newer = ConversionSummary(date: start.date.addingTimeInterval(60), ruleCounts: ["custom": 7], advancedRuleCount: 0,
-                                      dnsDomainCount: 0, unsupportedCount: 0, reloadErrors: ["privacy": "pending"])
+                                      dnsDomainCount: 0, unsupportedCount: 0, truncatedCount: 3, reloadErrors: ["privacy": "pending"])
         let carried = newer.applying(popup, attempted: BlockerShard.allCases, revisionBefore: start.reloadRevision)
         XCTAssertNotNil(carried.reloadErrors["social"], "the popup's failure must stay retryable")
         XCTAssertNotNil(carried.reloadErrors["privacy"], "the newer conversion's pending shard isn't cleared")
         XCTAssertEqual(carried.ruleCounts["custom"], 7, "counts from an older snapshot don't apply")
+        XCTAssertEqual(carried.truncatedCount, 3)
 
         // Only shards the operation actually restored take its rule count.
         var stale = start
@@ -234,8 +247,8 @@ final class SettingsTests: XCTestCase {
     func testAllowlistRevisionCountsEveryEdit() {
         var settings = SieveSettings()
         let start = settings.allowlistRevision
-        XCTAssertTrue(settings.toggleAllowlist("example.com"))
-        XCTAssertFalse(settings.toggleAllowlist("example.com"))
+        XCTAssertTrue(settings.setAllowlisted("example.com", true))
+        XCTAssertFalse(settings.setAllowlisted("example.com", false))
         XCTAssertEqual(settings.allowlist, [], "back where it started...")
         XCTAssertNotEqual(settings.allowlistRevision, start, "...but the edits are visible")
     }
@@ -494,7 +507,7 @@ final class SettingsTests: XCTestCase {
         let store = SettingsStore(paths: paths)
         try store.save(SieveSettings())
         let stale = store.load()  // e.g. the app's cached copy
-        try store.update { _ = $0.toggleAllowlist("example.com") }  // the popup adds a site
+        try store.update { _ = $0.setAllowlisted("example.com", true) }  // the popup adds a site
         let afterPopup = store.load().allowlistRevision
         try store.save(stale)  // the app saves its stale copy (which drops the site)
         let saved = store.load()
