@@ -2,7 +2,7 @@ import FilterKit
 import Foundation
 
 public protocol ListDownloading: Sendable {
-    /// The previous record is supplied only when the cached text exists.
+    /// The previous record is supplied only when the cached text matches the source URL and digest.
     func fetch(_ list: FilterListConfig, previous: DownloadRecord?) async -> FetchResult
 }
 
@@ -70,8 +70,8 @@ public struct FilterUpdater: FilterCompiling {
     public init(paths: SharedPaths = .current) { self.paths = paths }
 
     private enum DownloadOutcome: Sendable {
-        case downloaded(DownloadRecord)
-        case notModified
+        case downloaded(Data, DownloadRecord)
+        case notModified(DownloadRecord)
         case failed(String)
     }
 
@@ -87,24 +87,22 @@ public struct FilterUpdater: FilterCompiling {
 
         let store = DownloadsStore(paths: paths)
         let previous = store.load()
-        // Fetch and write in parallel. Merge record changes together after all text writes finish.
+        // Fetch concurrently, then publish text and update its record under the same coordination.
         let results = await withTaskGroup(of: (String, DownloadOutcome).self) { group in
             for list in enabled {
                 group.addTask {
-                    let record = hasCachedText(for: list) ? previous[list.id] : nil
+                    let previousRecord = previous[list.id]?.matching(list)
+                    let record = cachedText(for: list, record: previousRecord) == nil ? nil : previousRecord
                     switch await downloader.fetch(list, previous: record) {
                     case .downloaded(let data, let etag, let lastModified):
-                        do {
-                            try data.write(to: paths.listText(id: list.id), options: .atomic)
-                            let now = Date.now
-                            let record = DownloadRecord(sha256: Digest.sha256(data), etag: etag,
-                                                        lastModified: lastModified, date: now, lastAttempt: now)
-                            return (list.id, .downloaded(record))
-                        } catch {
-                            return (list.id, .failed(error.localizedDescription))
-                        }
+                        let now = Date.now
+                        let record = DownloadRecord(sha256: Digest.sha256(data), etag: etag,
+                                                    lastModified: lastModified, date: now, lastAttempt: now,
+                                                    sourceURL: list.url)
+                        return (list.id, .downloaded(data, record))
                     case .notModified:
-                        return (list.id, .notModified)
+                        guard let record else { return (list.id, .failed("HTTP 304 without matching cached text")) }
+                        return (list.id, .notModified(record))
                     case .failed(let error):
                         return (list.id, .failed(error))
                     }
@@ -119,21 +117,36 @@ public struct FilterUpdater: FilterCompiling {
         do {
             let now = Date.now
             try store.update { records in
-                for (id, result) in results {
+                for list in enabled {
+                    let id = list.id
+                    guard let result = results[id] else { continue }
+                    var record = records[id]?.matching(list) ?? DownloadRecord(sourceURL: list.url)
                     switch result {
-                    case .downloaded(let record):
-                        records[id] = record
-                        errors[id] = .some(nil)
-                    case .notModified:
-                        records[id, default: DownloadRecord()].date = now
-                        records[id]?.lastAttempt = now
-                        records[id]?.lastError = nil
+                    case .downloaded(let data, let fetched):
+                        do {
+                            try data.write(to: paths.listText(id: id), options: .atomic)
+                            record = fetched
+                            errors[id] = .some(nil)
+                        } catch {
+                            record.lastAttempt = now
+                            record.lastError = error.localizedDescription
+                            errors[id] = error.localizedDescription
+                        }
+                    case .notModified(let checked):
+                        guard record.sha256 == checked.sha256 else {
+                            errors[id] = "Cached text changed during the download"
+                            continue
+                        }
+                        record.date = now
+                        record.lastAttempt = now
+                        record.lastError = nil
                         errors[id] = .some(nil)
                     case .failed(let error):
-                        records[id, default: DownloadRecord()].lastError = error
-                        records[id]?.lastAttempt = now
+                        record.lastAttempt = now
+                        record.lastError = error
                         errors[id] = error
                     }
+                    records[id] = record
                 }
             }
         } catch {
@@ -156,14 +169,22 @@ public struct FilterUpdater: FilterCompiling {
         FileManager.default.fileExists(atPath: paths.listText(id: list.id).path)
     }
 
+    private func cachedText(for list: FilterListConfig, record: DownloadRecord?) -> Data? {
+        guard let hash = record?.matching(list)?.sha256,
+              let data = try? Data(contentsOf: paths.listText(id: list.id)),
+              Digest.sha256(data) == hash else { return nil }
+        return data
+    }
+
     /// Builds the DNS blocklist from cached text and user rules.
     public func build(settings: SieveSettings) throws -> BuildOutput {
         try Task.checkCancellation()
+        let records = DownloadsStore(paths: paths).load()
         var builder = DNSBlocklistBuilder()
         var listDomainCounts: [String: Int] = [:]
         for list in settings.lists.filter(\.enabled).sorted(by: { $0.id < $1.id }) {
             try Task.checkCancellation()
-            guard let data = try? Data(contentsOf: paths.listText(id: list.id)) else { continue }
+            guard let data = cachedText(for: list, record: records[list.id]) else { continue }
             let previousCount = builder.blockingEntryCount
             builder.add(listText: String(decoding: data, as: UTF8.self))
             listDomainCounts[list.id] = builder.blockingEntryCount - previousCount
@@ -185,7 +206,7 @@ public struct FilterUpdater: FilterCompiling {
 
         try Task.checkCancellation()
         let record = BuildRecord(fingerprint: fingerprint, date: .now, dnsDomainCount: output.dnsDomainCount,
-                                 listDomainCounts: output.listDomainCounts)
+                                 listDomainCounts: output.listDomainCounts, dnsSHA256: Digest.sha256(output.dns))
         try JSONFile.write(record, to: paths.build)
         return PublishResult(dnsChanged: dnsChanged)
     }

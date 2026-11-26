@@ -116,6 +116,7 @@ public struct DNSBlocklistBuilder: Sendable {
                 guard options.allSatisfy({ $0.elementsEqual("important".utf8) }) else { skipped += 1; return }
                 body = body[..<dollar]
             }
+            // AdGuard DNS uses ^| to anchor rules to the whole hostname.
             if body.suffix(2).elementsEqual("^|".utf8) {
                 body = body.dropLast(2)
             } else if body.last == UInt8(ascii: "^") {
