@@ -22,7 +22,7 @@ The DNS builder evaluates `!#if` conditions with `env_mobile` and `env_safari` s
 
 ```
  Filter list publishers
-          │ HTTPS, daily via BGAppRefreshTask or on demand
+          │ HTTPS, on demand or when iOS runs a background refresh
           ▼
  Sieve.app
    SyncEngine → FilterUpdater → download due lists (conditional GET)
@@ -36,7 +36,7 @@ The DNS builder evaluates `!#if` conditions with `env_mobile` and `env_safari` s
           ▼
  SievePacketTunnel (NEPacketTunnelProvider)
    DNS-only split tunnel at 198.18.0.2:53
-   Blocked domains → 0.0.0.0 / ::
+   Blocked A / AAAA → 0.0.0.0 / ::; other types → empty NOERROR
    Other queries   → selected DNS-over-HTTPS upstream
 ```
 
