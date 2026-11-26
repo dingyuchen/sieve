@@ -13,8 +13,6 @@ public struct FilterListConfig: Codable, Identifiable, Hashable, Sendable {
     public var target: Target
     public var enabled: Bool
     public var isCustom: Bool
-    public var lastUpdated: Date?
-    public var lastError: String?
 
     public init(id: String, name: String, url: URL, target: Target, enabled: Bool, isCustom: Bool = false) {
         self.id = id
@@ -49,108 +47,20 @@ public enum DNSUpstream: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
-public struct ConversionSummary: Codable, Hashable, Sendable {
-    public var date: Date
-    public var ruleCounts: [String: Int]
-    public var advancedRuleCount: Int
-    public var dnsDomainCount: Int
-    public var unsupportedCount: Int
-    public var truncatedCount: Int?
-    /// Shards whose file on disk Safari hasn't confirmed loading (e.g. blockers not running
-    /// yet, or an interrupted update). Reloading the same file again may fix these.
-    public var reloadErrors: [String: String]
-    /// Shards whose new rules Safari rejected, rolled back to the previous file. Reloading
-    /// can't fix these; only the next conversion clears them. (Optional for stored settings.)
-    public var rejectedRules: [String: String]?
-    /// Bumped by every `recordReloads` (app or web extension), so a long conversion can
-    /// tell that reload outcomes were recorded while it ran.
-    public var reloadRevision: Int?
-    public init(date: Date, ruleCounts: [String: Int], advancedRuleCount: Int, dnsDomainCount: Int, unsupportedCount: Int,
-                truncatedCount: Int? = nil, reloadErrors: [String: String], rejectedRules: [String: String]? = nil) {
-        self.date = date
-        self.ruleCounts = ruleCounts
-        self.advancedRuleCount = advancedRuleCount
-        self.dnsDomainCount = dnsDomainCount
-        self.unsupportedCount = unsupportedCount
-        self.truncatedCount = truncatedCount
-        self.reloadErrors = reloadErrors
-        self.rejectedRules = rejectedRules
-    }
-
-    /// Shards that may load if simply reloaded again.
-    public var retryableShards: [BlockerShard] {
-        reloadErrors.keys.sorted().compactMap(BlockerShard.init(rawValue:))
-    }
-
-    /// Records the outcome of reloading `attempted` shards' current files: confirmed ones
-    /// lose their reload error, failed ones get one (and stay retryable).
-    public mutating func recordReloads(attempted: [BlockerShard], failures: [(BlockerShard, Error)]) {
-        for shard in attempted { reloadErrors[shard.rawValue] = nil }
-        for (shard, error) in failures { reloadErrors[shard.rawValue] = error.localizedDescription }
-        reloadRevision = (reloadRevision ?? 0) + 1
-    }
-
-    /// Applies a reload `outcome` (a copy of an earlier version of this summary, updated for
-    /// the `attempted` shards) to this, the latest stored summary. Other shards keep what's
-    /// stored.
-    ///
-    /// - Failures always carry over, even if a newer conversion replaced the summary: that
-    ///   conversion may not have reloaded the shard, and a lost failure could leave Safari on
-    ///   old rules (e.g. a removed exemption), while an extra retry is cheap.
-    /// - Successes clear errors only for the same conversion and only if no other outcome
-    ///   was recorded meanwhile (`reloadRevision` unchanged since `revisionBefore`), since
-    ///   which came last is unknown.
-    /// - Rollback results (rejection, restored rule count) apply only to the `restored`
-    ///   shards, so a reload-only batch can't put back a stale count.
-    public func applying(_ outcome: ConversionSummary, attempted: [BlockerShard], restored: Set<BlockerShard> = [],
-                         revisionBefore: Int?) -> ConversionSummary {
-        var merged = self
-        let sameConversion = date == outcome.date
-        let concurrent = !sameConversion || reloadRevision != revisionBefore
-        for shard in attempted {
-            let key = shard.rawValue
-            if let error = outcome.reloadErrors[key] {
-                if sameConversion || merged.reloadErrors[key] == nil { merged.reloadErrors[key] = error }
-            } else if !concurrent {
-                merged.reloadErrors[key] = nil
-            }
-            guard sameConversion, restored.contains(shard) else { continue }
-            if let rejection = outcome.rejectedRules?[key] {
-                merged.rejectedRules = (merged.rejectedRules ?? [:]).merging([key: rejection]) { $1 }
-            }
-            if let count = outcome.ruleCounts[key] { merged.ruleCounts[key] = count }
-        }
-        merged.reloadRevision = (reloadRevision ?? 0) + 1
-        return merged
-    }
-
-    /// Every shard with a problem to report, for messages.
-    public var problemShards: [String] {
-        Set(reloadErrors.keys).union((rejectedRules ?? [:]).keys).sorted()
-    }
-}
-
 public struct SieveSettings: Codable, Hashable, Sendable {
     public var lists: [FilterListConfig]
     public var userRules: String
-    public var allowlist: [String] {
-        didSet { if allowlist != oldValue { allowlistRevision = (allowlistRevision ?? 0) &+ 1 } }
-    }
-    /// Bumped by every allowlist edit (app or Safari popup), so an update can tell the
-    /// allowlist changed while it ran even if it ended up the same (added, then removed).
-    public var allowlistRevision: Int?
+    public var allowlist: [String]
     public var dnsEnabled: Bool
     public var dnsUpstream: DNSUpstream
-    public var lastConversion: ConversionSummary?
 
     public init(lists: [FilterListConfig] = FilterCatalog.defaults, userRules: String = "", allowlist: [String] = [],
-                dnsEnabled: Bool = false, dnsUpstream: DNSUpstream = .cloudflare, lastConversion: ConversionSummary? = nil) {
+                dnsEnabled: Bool = false, dnsUpstream: DNSUpstream = .cloudflare) {
         self.lists = lists
         self.userRules = userRules
         self.allowlist = allowlist
         self.dnsEnabled = dnsEnabled
         self.dnsUpstream = dnsUpstream
-        self.lastConversion = lastConversion
     }
 
     public var allowlistSet: Set<String> { Set(allowlist.map(Domain.normalize)) }
@@ -194,144 +104,71 @@ public struct SettingsStore: Sendable {
 
     public init(paths: SharedPaths = .current) { self.paths = paths }
 
-    public func load() -> SieveSettings {
-        var result = SieveSettings()
-        var error: NSError?
-        NSFileCoordinator().coordinate(readingItemAt: paths.settings, options: [], error: &error) { url in
-            result = Self.read(url)
-        }
-        return result
-    }
-
-    public func save(_ settings: SieveSettings) throws {
-        var coordinationError: NSError?
-        var writeError: Error?
-        NSFileCoordinator().coordinate(writingItemAt: paths.settings, options: .forReplacing, error: &coordinationError) { url in
-            do {
-                // Never replace a file that can't be read or is damaged (it may hold the user's
-                // settings); the app sets damaged files aside at launch.
-                let stored = try Self.readStrict(url)
-                // The allowlist revision only moves forward from what's stored, even if the
-                // caller's copy is stale; otherwise a stale save could make an edit made in
-                // between (e.g. from the popup) look like it never happened.
-                var settings = settings
-                settings.allowlistRevision = settings.allowlist == stored.allowlist
-                    ? stored.allowlistRevision : (stored.allowlistRevision ?? 0) &+ 1
-                try Self.encode(settings).write(to: url, options: .atomic)
-            } catch {
-                writeError = error
-            }
-        }
-        if let e = coordinationError ?? writeError { throw e }
-        DarwinNotification.settingsChanged.post()
-    }
-
-    /// Load–modify–save as one coordinated write, so concurrent updates from the app and
-    /// its extensions (other processes) can't interleave and lose each other's changes.
-    @discardableResult
-    public func update<T>(_ body: (inout SieveSettings) throws -> T) throws -> T {
-        var coordinationError: NSError?
-        var outcome: Result<T, Error>?
-        var wrote = false
-        NSFileCoordinator().coordinate(writingItemAt: paths.settings, options: .forMerging, error: &coordinationError) { url in
-            // Read and write directly: nesting another coordinator here would deadlock.
-            outcome = Result {
-                // Unlike `load()`, a damaged file is an error here: writing defaults back
-                // would wipe the user's settings.
-                let original = try Self.readStrict(url)
-                var settings = original
-                let result = try body(&settings)
-                if settings != original {
-                    try Self.encode(settings).write(to: url, options: .atomic)
-                    wrote = true
-                }
-                return result
-            }
-        }
-        if let coordinationError { throw coordinationError }
-        guard let outcome else { throw CocoaError(.fileWriteUnknown) }
-        let result = try outcome.get()
-        // Only real changes wake the app, tunnel and extension.
-        if wrote { DarwinNotification.settingsChanged.post() }
-        return result
-    }
-
-    /// Why stored settings couldn't be read.
     public enum ReadError: Error {
-        /// Couldn't read the file (e.g. data protection before the first unlock): it may be
-        /// fine later, so it must not be replaced.
+        /// The file could not be read. It may become accessible later.
         case unreadable(Error)
-        /// The file is there but isn't valid settings.
+        /// The file does not contain valid settings.
         case damaged(Error)
     }
 
-    /// Like `load()`, but a missing file is the only case that yields defaults.
-    public func loadStrict() throws -> SieveSettings {
-        var coordinationError: NSError?
-        var result: Result<SieveSettings, Error> = .failure(CocoaError(.fileReadUnknown))
-        NSFileCoordinator().coordinate(readingItemAt: paths.settings, options: [], error: &coordinationError) { url in
-            result = Result { try Self.readStrict(url) }
+    /// Returns defaults only when the settings file is missing.
+    public func load() throws -> SieveSettings {
+        do {
+            return try Coordinated.read(paths.settings, Self.read)
+        } catch let error as ReadError {
+            throw error
+        } catch {
+            throw ReadError.unreadable(error)
         }
-        if let coordinationError { throw ReadError.unreadable(coordinationError) }
-        return try result.get()
     }
 
-    /// Moves the settings file aside (kept for inspection) if it is still damaged, checked
-    /// under coordination so a file repaired or replaced meanwhile isn't moved.
-    /// - Returns: where it was kept, or nil if it isn't damaged (any more).
+    /// Applies an edit to the latest settings under file coordination.
+    @discardableResult
+    public func update<T>(_ body: (inout SieveSettings) throws -> T) throws -> T {
+        let (result, changed) = try Coordinated.write(paths.settings) { url in
+            let original = try Self.read(url)
+            var settings = original
+            let result = try body(&settings)
+            guard settings != original else { return (result, false) }
+            try JSONFile.write(settings, to: url)
+            return (result, true)
+        }
+        if changed { DarwinNotification.settingsChanged.post() }
+        return result
+    }
+
+    /// Keeps a copy of damaged settings by moving the file after rechecking it under coordination.
     public func setAsideIfDamaged() throws -> URL? {
         let kept = paths.root.appendingPathComponent("settings.damaged-\(UUID().uuidString).json")
-        var coordinationError: NSError?
-        var outcome: Result<URL?, Error> = .success(nil)
-        NSFileCoordinator().coordinate(writingItemAt: paths.settings, options: .forMoving, error: &coordinationError) { url in
-            outcome = Result {
-                do {
-                    _ = try Self.readStrict(url)
-                    return nil  // readable now
-                } catch ReadError.damaged {
-                    try FileManager.default.moveItem(at: url, to: kept)
-                    return kept
-                }
+        let movedTo: URL? = try Coordinated.write(paths.settings, options: .forMoving) { url in
+            do {
+                _ = try Self.read(url)
+                return nil
+            } catch ReadError.damaged {
+                try FileManager.default.moveItem(at: url, to: kept)
+                return kept
             }
         }
-        if let coordinationError { throw coordinationError }
-        let movedTo = try outcome.get()
-        // The effective settings are now the defaults: wake the tunnel and extensions, so
-        // none keeps applying the damaged file's last good values (e.g. its allowlist).
         if movedTo != nil { DarwinNotification.settingsChanged.post() }
         return movedTo
     }
 
-    /// Defaults only for a file that doesn't exist (not for one that can't be accessed).
-    private static func readStrict(_ url: URL) throws -> SieveSettings {
+    private static func read(_ url: URL) throws -> SieveSettings {
         let data: Data
         do {
             data = try Data(contentsOf: url)
-        } catch CocoaError.fileReadNoSuchFile {
-            var settings = SieveSettings()
-            settings.mergeCatalog()
-            return settings
+        } catch where error.isNoSuchFile {
+            return SieveSettings()
         } catch {
             throw ReadError.unreadable(error)
         }
         var settings: SieveSettings
-        do { settings = try JSONDecoder().decode(SieveSettings.self, from: data) } catch { throw ReadError.damaged(error) }
+        do {
+            settings = try JSONDecoder().decode(SieveSettings.self, from: data)
+        } catch {
+            throw ReadError.damaged(error)
+        }
         settings.mergeCatalog()
         return settings
-    }
-
-    private static func read(_ url: URL) -> SieveSettings {
-        var result = SieveSettings()
-        if let data = try? Data(contentsOf: url), let decoded = try? JSONDecoder().decode(SieveSettings.self, from: data) {
-            result = decoded
-        }
-        result.mergeCatalog()
-        return result
-    }
-
-    private static func encode(_ settings: SieveSettings) throws -> Data {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        return try encoder.encode(settings)
     }
 }

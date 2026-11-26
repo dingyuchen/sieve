@@ -15,21 +15,25 @@ Sieve blocks ads and trackers on iOS the same way AdGuard for iOS does. It downl
             │  HTTPS, direct, daily (BGAppRefreshTask) or on demand
             ▼
  ┌──────────────── Sieve.app ────────────────┐
- │ FilterUpdater  → download list text       │
- │ FilterPipeline → parse once into the IR   │  Packages/SieveKit (pure Swift, unit tested on macOS)
- │   ├─ SafariConverter → 5 JSON shards      │
- │   ├─ advanced rules  → advanced.json      │
- │   └─ DNSBlocklistBuilder → dns.bin        │
- │ SFContentBlockerManager.reload (rollback  │
- │   to the previous shard if Safari rejects)│
+ │ SyncEngine: one loop, state from disk     │
+ │   download lists (conditional GET)        │
+ │   build if the inputs' fingerprint changed│  Packages/SieveKit (pure Swift, unit tested on macOS)
+ │     FilterPipeline → 5 JSON shards,       │
+ │       advanced.json; DNSBlocklistBuilder →│
+ │       dns.bin; build.json written last    │
+ │   reconcile: reload shards Safari owes    │
+ │     (roll back to the last accepted shard │
+ │      if Safari rejects new rules)         │
  └──────────────────┬────────────────────────┘
-                    ▼   App Group container (settings.json, shards/, advanced.json, dns.bin)
+                    ▼   App Group container (settings.json, lists/, downloads.json, shards/, advanced.json,
+                        dns.bin, build.json, served/, safari.json, good/)
    ┌────────────────┼──────────────────────┬──────────────────────────────┐
    ▼                ▼                      ▼                              ▼
  Blocker×5        Sieve Advanced          Packet tunnel                  Darwin notifications
  shard + user     content.js ⇄ background  198.18.0.2:53 only;            settings / dns-list changed
  allowlist merged  ⇄ native handler        blocked → 0.0.0.0 / ::,
- at load time      (AdvancedRuleIndex)     others → DoH (1.1.1.1 …)
+ at load time;    (AdvancedRuleIndex;      others → DoH (1.1.1.1 …)
+ records served/   popup toggle reconciles)
 ```
 
 ### Key design decisions
@@ -41,7 +45,13 @@ Sieve blocks ads and trackers on iOS the same way AdGuard for iOS does. It downl
 - **Shards split by category.** Each Safari content blocker holds at most 150k rules, so the five blockers each take one category: Ads, Privacy, Social, Annoyances and Custom.
   - Safari evaluates each blocker on its own, so **exceptions from every list are copied into every shard**.
   - Rule order within a shard matters, because `ignore-previous-rules` only cancels rules listed before it. The order is: blocks → network exceptions → cosmetic → `$elemhide` exceptions → `$important` → `$document` allowlists.
-- **The allowlist is merged when a blocker loads.** Each content blocker extension appends the user's allowlist to its pre-converted shard when Safari asks for it. Turning a site on or off therefore only needs a Safari reload, never a re-conversion. The Web Extension's toolbar popup does exactly this.
+- **The allowlist is merged when a blocker loads.** Each content blocker extension appends the user's allowlist to its pre-converted shard when Safari asks for it. Turning a site on or off therefore only needs a Safari reload, never a re-conversion. The Web Extension's toolbar popup saves the allowlist and reconciles the blockers itself.
+- **Owed work is computed, never stored.** `settings.json` holds only what the user chose (lists, rules, allowlist, DNS). Everything else is derived and written by one process each:
+  - The app writes downloaded lists with `downloads.json` (hash, ETag, errors), the build outputs, and `build.json` last. `build.json` holds a fingerprint of the inputs (enabled lists, their text hashes, user rules, a compiler version), so a build interrupted at any point is simply redone: its fingerprint never got written.
+  - Each blocker extension records in `served/<shard>.json` what it handed Safari: a counter, the shard's hash and the allowlist it merged in.
+  - `safari.json` records what Safari loaded per blocker. A reload counts only if the served counter moved by exactly one, so overlapping reloads from the app and the Safari popup are never mistaken for success; the blocker just stays owed and a later pass reloads it.
+  - A blocker is owed when its shard file or the current allowlist differs from what Safari loaded. The app's `SyncEngine` and the popup run the same `Reconciler` over that comparison, so a crash, suspension or edit mid-pass needs no special recovery. No file lock is held across a Safari reload: iOS kills suspended apps that hold locks in the shared container.
+- **Rejected rules roll back to the last accepted ones.** After every confirmed load the app keeps a copy of the shard in `good/`. If WebKit refuses to compile a new shard, the app puts the good copy back and reloads it; the rejection is shown until the next build. Without a good copy the new file stays: rules are never emptied because a reload failed. Its rejection is recorded in `safari.json`, so the same rules aren't reloaded again (WebKit would reject them again) until a new build or an allowlist change.
 - **Rule budget.** Cosmetic selectors are grouped about 250 per rule. Selectors that are obviously malformed are dropped first, because WebKit discards a whole grouped rule if any one selector in it is invalid.
 - **DNS lookups fit within the extension memory limit.** Blocked domains are stored as sorted 64-bit FNV-1a hashes in a memory-mapped file: 1M domains take about 8 MB. A lookup checks the name and each parent domain (`a.b.ads.com` → `b.ads.com` → `ads.com`).
 - **Blocked elements are collapsed.** A content blocker or the DNS tunnel stops the request, but the `<img>` or `<iframe>` keeps its size. `collapse.js` hides these elements, plus up to three wrappers that hold nothing else, so a blocked ad leaves no gap. It relies on how WebKit marks a blocked load:
@@ -56,7 +66,8 @@ Sieve blocks ads and trackers on iOS the same way AdGuard for iOS does. It downl
 ```
 Packages/SieveKit/
   Sources/FilterKit/      Rule IR, parser, Safari converter, advanced-rule index, DNS list + packet code
-  Sources/SieveShared/    App Group paths, settings store, filter catalog, updater, blocker merger
+  Sources/SieveShared/    App Group files and stores, settings, filter catalog, download/build/publish,
+                          sync engine and reconciler, blocker merger
   Sources/sievectl/       macOS CLI: convert real lists and validate them with WebKit
   Tests/                  XCTest suites (incl. compiling output with WKContentRuleListStore)
 App/                      SwiftUI app (Protection, Filters, My Rules, Allowlist)

@@ -70,7 +70,7 @@
       return;
     }
     render(result.allowlisted);
-    if (Array.isArray(result.reloadFailures) && result.reloadFailures.length) {
+    if (result.pending === true) {
       showNotApplied();
       return;
     }
