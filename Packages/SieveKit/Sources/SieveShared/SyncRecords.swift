@@ -66,7 +66,7 @@ public struct DownloadsStore: Sendable {
 
     func read<T>(_ body: ([String: DownloadRecord]) throws -> T) throws -> T {
         try Coordinated.read(paths.downloads) { url in
-            let records = (try? JSONFile.read([String: DownloadRecord].self, from: url)) ?? [:]
+            let records = try JSONFile.read([String: DownloadRecord].self, from: url) ?? [:]
             return try body(records)
         }
     }
@@ -81,11 +81,96 @@ public struct DownloadsStore: Sendable {
     /// Removes superseded text only after the replacement record is durable.
     func commit(_ body: (inout [String: DownloadRecord]) throws -> [URL]) throws {
         try Coordinated.write(paths.downloads) { url in
-            var records = (try? JSONFile.read([String: DownloadRecord].self, from: url)) ?? [:]
+            var records = try JSONFile.read([String: DownloadRecord].self, from: url) ?? [:]
             let superseded = try body(&records)
             try JSONFile.write(records, to: url)
             for file in superseded { try? FileManager.default.removeItem(at: file) }
         }
+    }
+
+    /// Reconciles the cache once per sync, while readers and download commits are excluded.
+    func maintain(lists: [FilterListConfig]) throws {
+        let recoveryError: DecodingError? = try Coordinated.write(paths.downloads) { url in
+            let original: [String: DownloadRecord]
+            let decodeError: DecodingError?
+            do {
+                original = try JSONFile.read([String: DownloadRecord].self, from: url) ?? [:]
+                decodeError = nil
+            } catch let error as DecodingError {
+                original = [:]
+                decodeError = error
+            }
+
+            let files: [URL]
+            do {
+                files = try FileManager.default.contentsOfDirectory(at: paths.listsDirectory,
+                                                                     includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
+                                                                     options: .skipsHiddenFiles)
+                    .filter { file in
+                        guard file.pathExtension == "txt" else { return false }
+                        return try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true
+                    }
+            } catch where error.isNoSuchFile {
+                files = []
+            }
+
+            let ids = Set(lists.map(\.id))
+            let fileNames = Set(files.map(\.lastPathComponent))
+            var records = original.filter { ids.contains($0.key) }
+            for id in ids {
+                if decodeError != nil, let digest = try recoveredDigest(id: id, files: files) {
+                    records[id] = DownloadRecord(sha256: digest)
+                    continue
+                }
+
+                let legacy = paths.listText(id: id)
+                guard fileNames.contains(legacy.lastPathComponent) else { continue }
+                let data = try Data(contentsOf: legacy)
+                let digest = Digest.sha256(data)
+                guard records[id]?.sha256 == nil || records[id]?.sha256 == digest else { continue }
+                try data.write(to: paths.listText(id: id, digest: digest), options: .atomic)
+                if records[id]?.sha256 == nil { records[id] = DownloadRecord(sha256: digest) }
+            }
+
+            if decodeError != nil {
+                // Keep the original in place until its replacement can be written atomically.
+                let backup = paths.root.appendingPathComponent("downloads.damaged-\(UUID().uuidString).json")
+                try FileManager.default.copyItem(at: url, to: backup)
+            }
+            if decodeError != nil || records != original { try JSONFile.write(records, to: url) }
+
+            let referenced = Set(records.compactMap { id, record in
+                record.sha256.map { paths.listText(id: id, digest: $0).lastPathComponent }
+            })
+            for file in files where !referenced.contains(file.lastPathComponent) {
+                try? FileManager.default.removeItem(at: file)
+            }
+            return decodeError
+        }
+        // Defer downloads and publication until the next pass after recovering the index.
+        if let recoveryError { throw recoveryError }
+    }
+
+    private func recoveredDigest(id: String, files: [URL]) throws -> String? {
+        let prefix = "\(id)-"
+        let candidates = files.filter {
+            let name = $0.deletingPathExtension().lastPathComponent
+            return name.hasPrefix(prefix) && name.dropFirst(prefix.count).count == 64
+        }
+        // With no index, prefer the newest intact snapshot. Filename order breaks timestamp ties.
+        let dated = try candidates.map { file in
+            (file, try file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate ?? .distantPast)
+        }
+        let sorted = dated.sorted { lhs, rhs in
+            lhs.1 == rhs.1 ? lhs.0.lastPathComponent < rhs.0.lastPathComponent : lhs.1 > rhs.1
+        }
+        for (file, _) in sorted {
+            let digest = Digest.sha256(try Data(contentsOf: file))
+            if file.lastPathComponent == paths.listText(id: id, digest: digest).lastPathComponent {
+                return digest
+            }
+        }
+        return nil
     }
 }
 
