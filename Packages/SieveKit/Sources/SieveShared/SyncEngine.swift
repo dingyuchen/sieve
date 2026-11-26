@@ -83,36 +83,36 @@ public actor SyncEngine {
         repeat {
             again = false
             guard !Task.isCancelled, let settings = try? SettingsStore(paths: paths).load() else { return }
-            let updater = FilterUpdater(paths: paths)
-            let enabled = settings.lists.filter(\.enabled)
-            try? updater.adoptLegacyText(for: enabled)
-            var cache = updater.cacheState(for: enabled)
-            // Due per list, so a list that keeps failing doesn't make every run fetch all the others.
-            let force = forceDownloadRequested
-            forceDownloadRequested = false
-            let lists = enabled.filter { list in
-                let record = cache.records[list.id]
-                let matchesSource = record?.sourceURL == list.url
-                let attemptedSource = record?.lastAttemptURL == list.url
-                let hasText = matchesSource && cache.digests[list.id] != nil
-                let retryRecord = matchesSource || attemptedSource ? record : nil
-                return force || DownloadRecord.isDue(retryRecord, hasText: hasText,
-                                            refreshInterval: refreshInterval, retryInterval: retryInterval,
-                                            missingTextRetryInterval: missingTextRetryInterval)
-            }
-            if !lists.isEmpty {
-                onProgress(Progress(phase: .downloading, completed: 0, total: lists.count))
-                _ = await updater.download(lists, using: downloader)
-                guard !Task.isCancelled else { return }
-                cache = updater.cacheState(for: enabled)
-            }
+            do {
+                let updater = FilterUpdater(paths: paths)
+                let enabled = settings.lists.filter(\.enabled)
+                try DownloadsStore(paths: paths).maintain(lists: settings.lists)
+                var cache = try updater.cacheState(for: enabled)
+                // Due per list, so a list that keeps failing doesn't make every run fetch all the others.
+                let force = forceDownloadRequested
+                forceDownloadRequested = false
+                let lists = enabled.filter { list in
+                    let record = cache.records[list.id]
+                    let matchesSource = record?.sourceURL == list.url
+                    let attemptedSource = record?.lastAttemptURL == list.url
+                    let hasText = matchesSource && cache.digests[list.id] != nil
+                    let retryRecord = matchesSource || attemptedSource ? record : nil
+                    return force || DownloadRecord.isDue(retryRecord, hasText: hasText,
+                                                refreshInterval: refreshInterval, retryInterval: retryInterval,
+                                                missingTextRetryInterval: missingTextRetryInterval)
+                }
+                if !lists.isEmpty {
+                    onProgress(Progress(phase: .downloading, completed: 0, total: lists.count))
+                    _ = try await updater.downloadChecked(lists, using: downloader)
+                    guard !Task.isCancelled else { return }
+                    cache = try updater.cacheState(for: enabled)
+                }
 
-            guard !Task.isCancelled else { return }
-            let fingerprint = BuildInputs.fingerprint(settings: settings, listDigests: cache.digests)
-            let previousBuild = BuildRecord.load(paths: paths)
-            if previousBuild?.matches(fingerprint: fingerprint, dnsBlocklist: paths.dnsBlocklist) != true {
-                onProgress(Progress(phase: .building, completed: 0, total: 0))
-                do {
+                guard !Task.isCancelled else { return }
+                let fingerprint = BuildInputs.fingerprint(settings: settings, listDigests: cache.digests)
+                let previousBuild = BuildRecord.load(paths: paths)
+                if previousBuild?.matches(fingerprint: fingerprint, dnsBlocklist: paths.dnsBlocklist) != true {
+                    onProgress(Progress(phase: .building, completed: 0, total: 0))
                     let build = Task.detached { [compiler] in try compiler.build(settings: settings) }
                     let output = try await withTaskCancellationHandler {
                         try await build.value
@@ -124,12 +124,12 @@ public actor SyncEngine {
                     let builtFingerprint = BuildInputs.fingerprint(settings: settings, listDigests: output.listDigests)
                     _ = try compiler.publish(output, fingerprint: builtFingerprint)
                     lastBuildError = nil
-                } catch {
-                    guard !Task.isCancelled else { return }
-                    lastBuildError = error.localizedDescription
+                } else {
+                    lastBuildError = nil
                 }
-            } else {
-                lastBuildError = nil
+            } catch {
+                guard !Task.isCancelled else { return }
+                lastBuildError = error.localizedDescription
             }
         } while again && !Task.isCancelled
     }

@@ -1,4 +1,5 @@
 import FilterKit
+import Foundation
 @testable import SieveShared
 import XCTest
 
@@ -128,6 +129,27 @@ final class BuildTests: XCTestCase {
         XCTAssertEqual(checked.etag, first.etag)
         XCTAssertNil(checked.lastError)
         XCTAssertEqual(try Data(contentsOf: cached), data)
+    }
+
+    func testHTTPPartialContentKeepsCommittedSnapshot() async throws {
+        let paths = try paths()
+        let updater = FilterUpdater(paths: paths)
+        let list = list("example")
+        let full = Data("||original.example^".utf8)
+        _ = await updater.download([list], using: FakeDownloader(previous: nil, result:
+            .downloaded(full, etag: "full", lastModified: nil)))
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [PartialContentProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let errors = await updater.download([list], session: session)
+        XCTAssertEqual(errors, [list.id: "HTTP 206"])
+        let record = try XCTUnwrap(DownloadsStore(paths: paths).load()[list.id])
+        let digest = Digest.sha256(full)
+        XCTAssertEqual(record.sha256, digest)
+        XCTAssertEqual(record.etag, "full")
+        XCTAssertEqual(try Data(contentsOf: paths.listText(id: list.id, digest: digest)), full)
     }
 
     func testDownloadIsDue() {
@@ -282,4 +304,19 @@ private struct FakeDownloader: ListDownloading {
         XCTAssertEqual(previous, self.previous)
         return result
     }
+}
+
+private final class PartialContentProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let response = HTTPURLResponse(url: request.url!, statusCode: 206, httpVersion: nil,
+                                       headerFields: ["Content-Range": "bytes 0-6/99"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data("partial".utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

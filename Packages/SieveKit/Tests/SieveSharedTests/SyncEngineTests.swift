@@ -162,8 +162,10 @@ final class SyncEngineTests: XCTestCase {
             records[list.id]?.sha256 = digest
             throw CancellationError()
         })
+        let orphan = paths.listText(id: list.id, digest: digest)
         XCTAssertEqual(store.load()[list.id], previous)
         XCTAssertEqual(try Data(contentsOf: previousFile), original)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: orphan.path))
         try settings.update { $0.userRules = "||user.example^" }
         await engine.run(forceDownload: true)
         let dns = try DNSBlocklist(contentsOf: paths.dnsBlocklist)
@@ -172,6 +174,7 @@ final class SyncEngineTests: XCTestCase {
         XCTAssertFalse(dns.isBlocked("interrupted.example"))
         let calls = await downloader.calls
         XCTAssertEqual(calls.map { $0.previous?.etag }, [nil, "first"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path))
     }
 
     func testCorruptCacheRepairBackoffAndRecoveryWithOriginalBytes() async throws {
@@ -291,6 +294,100 @@ final class SyncEngineTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: paths.dnsBlocklist), published)
         let error = await engine.lastBuildError
         XCTAssertNil(error)
+    }
+
+    func testDeletingCustomListPrunesItsRecordAndSnapshot() async throws {
+        let paths = try fixture()
+        let settings = SettingsStore(paths: paths)
+        let deleted = FilterListConfig(id: "deleted", name: "Deleted", url: URL(string: "https://example.com/deleted")!,
+                                       enabled: true, isCustom: true)
+        let kept = FilterListConfig(id: "kept", name: "Kept", url: URL(string: "https://example.com/kept")!,
+                                    enabled: true, isCustom: true)
+        try settings.update { $0.lists += [deleted, kept] }
+        let data = Data("||cached.example^".utf8)
+        let downloader = ScriptedDownloader(Dictionary(uniqueKeysWithValues: [deleted, kept].map {
+            ($0.id, [.downloaded(data, etag: nil, lastModified: nil)])
+        }))
+        let engine = SyncEngine(paths: paths, downloader: downloader, compiler: FilterUpdater(paths: paths))
+        await engine.run()
+
+        try settings.update { value in
+            value.lists.removeAll { $0.id == deleted.id }
+            let index = try XCTUnwrap(value.lists.firstIndex { $0.id == kept.id })
+            value.lists[index].enabled = false
+        }
+        await engine.run()
+        let digest = Digest.sha256(data)
+        let records = DownloadsStore(paths: paths).load()
+        XCTAssertNil(records[deleted.id])
+        XCTAssertEqual(records[kept.id]?.sha256, digest)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: paths.listText(id: deleted.id, digest: digest).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: paths.listText(id: kept.id, digest: digest).path))
+    }
+
+    func testUnreadableIndexAbortsSyncAndRecoversOnNextRun() async throws {
+        let paths = try fixture()
+        let settings = SettingsStore(paths: paths)
+        let downloader = ScriptedDownloader()
+        let compiler = TrackingCompiler(paths)
+        let engine = SyncEngine(paths: paths, downloader: downloader, compiler: compiler)
+        await engine.run()
+        let original = try Data(contentsOf: paths.dnsBlocklist)
+        let previous = BuildRecord.load(paths: paths)
+        try settings.update { $0.userRules = "||user.example^" }
+        try FileManager.default.createDirectory(at: paths.downloads, withIntermediateDirectories: false)
+
+        await engine.run()
+        let error = await engine.lastBuildError
+        XCTAssertNotNil(error)
+        XCTAssertEqual(compiler.buildCount, 1)
+        XCTAssertEqual(BuildRecord.load(paths: paths), previous)
+        XCTAssertEqual(try Data(contentsOf: paths.dnsBlocklist), original)
+        XCTAssertThrowsError(try DownloadsStore(paths: paths).update { _ in })
+        var isDirectory: ObjCBool = false
+        XCTAssertTrue(FileManager.default.fileExists(atPath: paths.downloads.path, isDirectory: &isDirectory))
+        XCTAssertTrue(isDirectory.boolValue)
+
+        try FileManager.default.removeItem(at: paths.downloads)
+        await engine.run()
+        XCTAssertTrue(try DNSBlocklist(contentsOf: paths.dnsBlocklist).isBlocked("user.example"))
+    }
+
+    func testDamagedIndexIsBackedUpAndRecoversSnapshotsBeforeNextSync() async throws {
+        let paths = try fixture()
+        let settings = SettingsStore(paths: paths)
+        let list = FilterListConfig(id: "test", name: "Test", url: URL(string: "https://example.com/list")!,
+                                    enabled: true, isCustom: true)
+        try settings.update { $0.lists.append(list) }
+        let data = Data("||cached.example^".utf8)
+        let downloader = ScriptedDownloader([list.id: [.downloaded(data, etag: "old", lastModified: nil), .failed("offline")]])
+        let engine = SyncEngine(paths: paths, downloader: downloader, compiler: FilterUpdater(paths: paths))
+        await engine.run()
+
+        let damaged = Data("{ broken".utf8)
+        try damaged.write(to: paths.downloads, options: .atomic)
+        try settings.update { $0.userRules = "||user.example^" }
+        let original = try Data(contentsOf: paths.dnsBlocklist)
+        await engine.run()
+        let names = try FileManager.default.contentsOfDirectory(atPath: paths.root.path)
+        let backup = try XCTUnwrap(names.first { $0.hasPrefix("downloads.damaged-") })
+        XCTAssertEqual(try Data(contentsOf: paths.root.appendingPathComponent(backup)), damaged)
+        XCTAssertEqual(try Data(contentsOf: paths.dnsBlocklist), original)
+        let recovered = try XCTUnwrap(DownloadsStore(paths: paths).load()[list.id])
+        XCTAssertEqual(recovered.sha256, Digest.sha256(data))
+        XCTAssertNil(recovered.sourceURL)
+        let error = await engine.lastBuildError
+        XCTAssertNotNil(error)
+        let beforeRetry = await downloader.calls
+        XCTAssertEqual(beforeRetry.count, 1)
+
+        await engine.run()
+        let dns = try DNSBlocklist(contentsOf: paths.dnsBlocklist)
+        XCTAssertTrue(dns.isBlocked("cached.example"))
+        XCTAssertTrue(dns.isBlocked("user.example"))
+        let calls = await downloader.calls
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertNil(calls.last?.previous)
     }
 
     func testUnchangedDownloadsSkipBuild() async throws {

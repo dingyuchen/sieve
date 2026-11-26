@@ -24,14 +24,12 @@ public struct URLSessionListDownloader: ListDownloading {
         request.setValue(previous?.lastModified, forHTTPHeaderField: "If-Modified-Since")
         do {
             let (data, response) = try await session.data(for: request)
-            let http = response as? HTTPURLResponse
-            if let http {
-                if http.statusCode == 304 { return .notModified }
-                guard (200..<300).contains(http.statusCode) else { return .failed("HTTP \(http.statusCode)") }
-            }
+            guard let http = response as? HTTPURLResponse else { return .failed("Expected an HTTP response") }
+            if http.statusCode == 304 { return .notModified }
+            guard http.statusCode == 200 else { return .failed("HTTP \(http.statusCode)") }
             guard String(data: data, encoding: .utf8) != nil else { return .failed("Not UTF-8 text") }
-            return .downloaded(data, etag: http?.value(forHTTPHeaderField: "ETag"),
-                               lastModified: http?.value(forHTTPHeaderField: "Last-Modified"))
+            return .downloaded(data, etag: http.value(forHTTPHeaderField: "ETag"),
+                               lastModified: http.value(forHTTPHeaderField: "Last-Modified"))
         } catch {
             return .failed(error.localizedDescription)
         }
@@ -80,22 +78,26 @@ public struct FilterUpdater: FilterCompiling {
 
     /// Downloads enabled lists concurrently. Returns per-list errors (nil on success).
     public func download(_ lists: [FilterListConfig], using downloader: ListDownloading) async -> [String: String?] {
+        do {
+            return try await downloadChecked(lists, using: downloader)
+        } catch {
+            return lists.filter(\.enabled).reduce(into: [:]) { $0[$1.id] = error.localizedDescription }
+        }
+    }
+
+    func downloadChecked(_ lists: [FilterListConfig], using downloader: ListDownloading) async throws -> [String: String?] {
         let enabled = lists.filter(\.enabled)
         guard !enabled.isEmpty else { return [:] }
-        do {
-            try FileManager.default.createDirectory(at: paths.listsDirectory, withIntermediateDirectories: true)
-        } catch {
-            return enabled.reduce(into: [:]) { $0[$1.id] = error.localizedDescription }
-        }
+        try FileManager.default.createDirectory(at: paths.listsDirectory, withIntermediateDirectories: true)
 
         let store = DownloadsStore(paths: paths)
-        try? adoptLegacyText(for: enabled)
-        let validators = (try? store.read { records in
+        try adoptLegacyText(for: enabled)
+        let validators = try store.read { records in
             enabled.reduce(into: [String: DownloadRecord]()) { result, list in
                 let record = records[list.id]?.matching(list)
                 if cachedText(for: list, record: record) != nil { result[list.id] = record }
             }
-        }) ?? [:]
+        }
         // Fetch concurrently, then publish text and update its record under the same coordination.
         let results = await withTaskGroup(of: (String, DownloadOutcome).self) { group in
             for list in enabled {
@@ -122,64 +124,54 @@ public struct FilterUpdater: FilterCompiling {
         }
 
         var errors: [String: String?] = [:]
-        do {
-            let now = Date.now
-            try store.commit { records in
-                var superseded: [URL] = []
-                for list in enabled {
-                    let id = list.id
-                    guard let result = results[id] else { continue }
-                    var record = records[id] ?? DownloadRecord()
-                    switch result {
-                    case .downloaded(let data, var fetched):
-                        do {
-                            let digest = Digest.sha256(data)
-                            try data.write(to: paths.listText(id: id, digest: digest), options: .atomic)
-                            if let oldDigest = record.sha256, oldDigest != digest {
-                                superseded.append(paths.listText(id: id, digest: oldDigest))
-                            }
-                            superseded.append(paths.listText(id: id))
-                            fetched.sha256 = digest
-                            record = fetched
-                            errors[id] = .some(nil)
-                        } catch {
-                            record.lastAttempt = now
-                            record.lastError = error.localizedDescription
-                            record.lastAttemptWasCacheRepair = validators[id] == nil ? true : nil
-                            record.lastAttemptURL = record.sourceURL == list.url ? nil : list.url
-                            errors[id] = error.localizedDescription
+        let now = Date.now
+        try store.commit { records in
+            var superseded: [URL] = []
+            for list in enabled {
+                let id = list.id
+                guard let result = results[id] else { continue }
+                var record = records[id] ?? DownloadRecord()
+                switch result {
+                case .downloaded(let data, var fetched):
+                    do {
+                        let digest = Digest.sha256(data)
+                        try data.write(to: paths.listText(id: id, digest: digest), options: .atomic)
+                        if let oldDigest = record.sha256, oldDigest != digest {
+                            superseded.append(paths.listText(id: id, digest: oldDigest))
                         }
-                    case .notModified(let checked):
-                        guard record.sourceURL == list.url, record.sha256 == checked.sha256 else {
-                            errors[id] = "Cached text changed during the download"
-                            continue
-                        }
-                        record.date = now
-                        record.lastAttempt = now
-                        record.lastError = nil
-                        record.lastAttemptWasCacheRepair = nil
-                        record.lastAttemptURL = nil
+                        superseded.append(paths.listText(id: id))
+                        fetched.sha256 = digest
+                        record = fetched
                         errors[id] = .some(nil)
-                    case .failed(let error, let repairingCache):
+                    } catch {
                         record.lastAttempt = now
-                        record.lastError = error
-                        record.lastAttemptWasCacheRepair = repairingCache ? true : nil
+                        record.lastError = error.localizedDescription
+                        record.lastAttemptWasCacheRepair = validators[id] == nil ? true : nil
                         record.lastAttemptURL = record.sourceURL == list.url ? nil : list.url
-                        errors[id] = error
+                        errors[id] = error.localizedDescription
                     }
-                    records[id] = record
+                case .notModified(let checked):
+                    guard record.sourceURL == list.url, record.sha256 == checked.sha256 else {
+                        errors[id] = "Cached text changed during the download"
+                        continue
+                    }
+                    record.date = now
+                    record.lastAttempt = now
+                    record.lastError = nil
+                    record.lastAttemptWasCacheRepair = nil
+                    record.lastAttemptURL = nil
+                    errors[id] = .some(nil)
+                case .failed(let error, let repairingCache):
+                    record.lastAttempt = now
+                    record.lastError = error
+                    record.lastAttemptWasCacheRepair = repairingCache ? true : nil
+                    record.lastAttemptURL = record.sourceURL == list.url ? nil : list.url
+                    errors[id] = error
                 }
-                try Task.checkCancellation()
-                return superseded
+                records[id] = record
             }
-        } catch {
-            for (id, result) in results {
-                if case .failed(let message, _) = result {
-                    errors[id] = message
-                } else {
-                    errors[id] = error.localizedDescription
-                }
-            }
+            try Task.checkCancellation()
+            return superseded
         }
         return errors
     }
@@ -189,12 +181,12 @@ public struct FilterUpdater: FilterCompiling {
     }
 
     public func hasCachedText(for list: FilterListConfig) -> Bool {
-        cacheState(for: [list]).digests[list.id] != nil
+        (try? cacheState(for: [list]))?.digests[list.id] != nil
     }
 
     func adoptLegacyText(for lists: [FilterListConfig]) throws {
         let store = DownloadsStore(paths: paths)
-        let records = store.load()
+        let records = try store.read { $0 }
         let candidates = lists.filter {
             records[$0.id]?.sha256 == nil && FileManager.default.fileExists(atPath: paths.listText(id: $0.id).path)
         }
@@ -208,13 +200,13 @@ public struct FilterUpdater: FilterCompiling {
         }
     }
 
-    func cacheState(for lists: [FilterListConfig]) -> (records: [String: DownloadRecord], digests: [String: String]) {
-        (try? DownloadsStore(paths: paths).read { records in
+    func cacheState(for lists: [FilterListConfig]) throws -> (records: [String: DownloadRecord], digests: [String: String]) {
+        try DownloadsStore(paths: paths).read { records in
             let digests = lists.reduce(into: [String: String]()) { result, list in
                 result[list.id] = cachedText(for: list, record: records[list.id])?.digest
             }
             return (records, digests)
-        }) ?? ([:], [:])
+        }
     }
 
     private func cachedText(for list: FilterListConfig, record: DownloadRecord?) -> (data: Data, digest: String)? {
