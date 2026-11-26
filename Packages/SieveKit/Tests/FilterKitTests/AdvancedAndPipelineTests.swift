@@ -107,6 +107,22 @@ final class FilterPipelineTests: XCTestCase {
         XCTAssertEqual(blocked, expectedOrder)
     }
 
+    /// Lines ending in LF, CRLF and CR mixed: every piece size (so some cuts fall between a CR
+    /// and its LF) sees the same lines, in order.
+    func testMixedLineEndingsAcrossPieces() throws {
+        let endings = ["\n", "\r\n", "\r"]
+        let text = (0..<300).map { "||m\($0).example^" + endings[$0 % 3] }.joined()
+        let expectedOrder = (0..<300).map { SafariRegex.fromPattern("||m\($0).example^") }
+        for size in 1...40 {
+            var pipeline = FilterPipeline()
+            pipeline.chunkSize = size
+            let output = try pipeline.run(sources: [FilterSource(id: "m", text: text, shard: .general)])
+            XCTAssertEqual(output.stats.totalLines, 300, "piece size \(size)")
+            let rules = try JSONDecoder().decode([ContentBlockerRule].self, from: XCTUnwrap(output.shards[.general]?.json))
+            XCTAssertEqual(rules.map(\.trigger.urlFilter), expectedOrder, "piece size \(size)")
+        }
+    }
+
     /// Text bridged from NSString (not stored as UTF-8) converts like a native string.
     func testBridgedTextGivesTheSameOutput() throws {
         let text = (0..<2000).map { "||ad\($0).example^\nexemple-\($0).fr##.publicité\n||ad\($0).example^$badfilter" }

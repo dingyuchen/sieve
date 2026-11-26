@@ -253,26 +253,23 @@ public struct RuleParser: Sendable {
         text.utf8.split(separator: UInt8(ascii: ","), omittingEmptySubsequences: omittingEmpty).map { Substring($0) }
     }
 
-    /// `~Name=value` → `name`.
-    private static func optionName(_ option: Substring) -> String {
-        var name = option.utf8.firstIndex(of: UInt8(ascii: "=")).map { option[..<$0] } ?? option
-        if isNegated(name) { name = name[name.utf8.index(after: name.startIndex)...] }
-        return name.lowercased()
+    /// `~Name=value` → (`name`, negated: true, `value`). The value is nil if absent or empty.
+    private static func splitOption(_ option: Substring) -> (name: String, negated: Bool, value: Substring?) {
+        var name = option, value: Substring?
+        if let equals = option.utf8.firstIndex(of: UInt8(ascii: "=")) {
+            name = option[..<equals]
+            let rest = option[option.utf8.index(after: equals)...]
+            value = rest.isEmpty ? nil : rest
+        }
+        let negated = name.utf8.first == UInt8(ascii: "~")
+        if negated { name = name[name.utf8.index(after: name.startIndex)...] }
+        return (name.lowercased(), negated, value)
     }
-
-    /// `name=value` → `value`; nil if there is none.
-    private static func optionValue(_ option: Substring) -> String? {
-        guard let equals = option.utf8.firstIndex(of: UInt8(ascii: "=")) else { return nil }
-        let value = option[option.utf8.index(after: equals)...]
-        return value.isEmpty ? nil : String(value)
-    }
-
-    private static func isNegated(_ option: Substring) -> Bool { option.utf8.first == UInt8(ascii: "~") }
 
     private static func looksLikeOptions(_ text: Substring) -> Bool {
         guard !text.isEmpty else { return false }
         return optionList(text, omittingEmpty: false).allSatisfy { opt in
-            let name = optionName(opt)
+            let name = splitOption(opt).name
             return supportedOptions.contains(name) || unsupportedOptions.contains(name)
         }
     }
@@ -313,9 +310,7 @@ public struct RuleParser: Sendable {
         var onlyIneffectiveOptions = false
         if let optionsPart {
             for option in Self.optionList(optionsPart, omittingEmpty: true) {
-                let negated = Self.isNegated(option)
-                let name = Self.optionName(option)
-                let value = Self.optionValue(option)
+                let (name, negated, value) = Self.splitOption(option)
                 if Self.unsupportedOptions.contains(name) { return .unsupported(reason: "$\(name)") }
                 if let type = Self.typeOptions[name] {
                     if negated { rule.excludedResourceTypes.insert(type) } else { rule.resourceTypes.insert(type) }
@@ -327,7 +322,7 @@ public struct RuleParser: Sendable {
                 case "match-case": rule.matchCase = !negated
                 case "important": rule.isImportant = true
                 case "domain", "from":
-                    guard let value, let constraint = Domain.parseList(value, separator: "|") else {
+                    guard let value, let constraint = Domain.parseList(String(value), separator: "|") else {
                         return .unsupported(reason: "$domain value")
                     }
                     rule.domains = constraint

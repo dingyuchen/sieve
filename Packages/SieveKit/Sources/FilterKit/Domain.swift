@@ -23,13 +23,9 @@ public enum Domain {
 
     /// ASCII hostname check: letters, digits, `-`, `_` and dots; no empty labels.
     public static func isValidHostname(_ host: String) -> Bool {
-        isValidHostname(utf8: host.utf8)
-    }
-
-    static func isValidHostname(utf8 host: some Collection<UInt8>) -> Bool {
-        guard !host.isEmpty, host.count <= 253 else { return false }
+        guard !host.isEmpty, host.utf8.count <= 253 else { return false }
         var labelLength = 0
-        for byte in host {
+        for byte in host.utf8 {
             switch byte {
             case UInt8(ascii: "."):
                 if labelLength == 0 { return false }
