@@ -45,6 +45,16 @@ public struct PipelineStats: Sendable, Equatable {
     public var unsupported = 0
     public var badfiltered = 0
     public var unsupportedReasons: [String: Int] = [:]
+
+    mutating func add(_ other: PipelineStats) {
+        totalLines += other.totalLines
+        networkRules += other.networkRules
+        cosmeticRules += other.cosmeticRules
+        advancedRules += other.advancedRules
+        unsupported += other.unsupported
+        badfiltered += other.badfiltered
+        unsupportedReasons.merge(other.unsupportedReasons, uniquingKeysWith: +)
+    }
 }
 
 public struct PipelineOutput: Sendable {
@@ -57,18 +67,61 @@ public struct PipelineOutput: Sendable {
 /// This mirrors AdGuard's approach of converting locally, so no server is needed.
 public struct FilterPipeline: Sendable {
     /// Bump whenever the same input produces different shards, advanced.json, or dns.bin.
-    public static let compilerVersion = 1
+    /// 2: advanced.json has sorted keys.
+    public static let compilerVersion = 2
 
     public var converter: SafariConverter
+    /// Lists are parsed in pieces of about this many bytes, in parallel.
+    var chunkSize = 128 * 1024
 
     public init(converter: SafariConverter = SafariConverter()) {
         self.converter = converter
     }
 
     public func run(sources: [FilterSource]) throws -> PipelineOutput {
-        var stats = PipelineStats()
+        // The byte-level parsing reads UTF-8 in place; a bridged NSString would be re-copied
+        // for each search, so copy it once here (free for native strings).
+        let sources = sources.map { source in
+            var source = source
+            source.text.makeContiguousUTF8()
+            return source
+        }
+        // Merged in a function of its own, so the parsed pieces are freed before conversion.
+        let (stats, networkByShard, cosmeticByShard, exceptions, advanced) = Self.parseAll(sources, chunkSize: chunkSize)
+
+        // A shard with only exceptions blocks nothing; emit an empty list instead.
+        let preparedExceptions = converter.prepare(exceptions)
+        let outputs = concurrentMap(BlockerShard.allCases.count) { i in
+            let shard = BlockerShard.allCases[i]
+            let network = networkByShard[shard] ?? [], cosmetic = cosmeticByShard[shard] ?? []
+            let result = !network.isEmpty || !cosmetic.isEmpty
+                ? converter.convert(network: network, cosmetic: cosmetic, exceptions: preparedExceptions)
+                : SafariConversionResult(rules: [], skipped: preparedExceptions.skipped, truncated: 0)
+            return Result {
+                ShardOutput(json: try ContentBlockerRule.encode(result.rules), ruleCount: result.rules.count,
+                            skipped: result.skipped, truncated: result.truncated)
+            }
+        }
+        let shards = Dictionary(uniqueKeysWithValues: try zip(BlockerShard.allCases, outputs.map { try $0.get() }))
+
+        return PipelineOutput(shards: shards, advanced: advanced, stats: stats)
+    }
+
+    private static func parseAll(_ sources: [FilterSource], chunkSize: Int) -> (
+        PipelineStats, [BlockerShard: [NetworkRule]], [BlockerShard: [CosmeticRule]], GlobalExceptions, AdvancedRuleSet
+    ) {
         let badfilters = Self.collectBadfilters(sources)
 
+        // Parse every list in line-aligned pieces on all cores, then merge the pieces in
+        // order, so the result is the same as parsing the lists line by line.
+        let pieces = sources.flatMap { source in
+            source.text.lineAlignedChunks(size: chunkSize).map { (text: $0, source: source) }
+        }
+        var parsed = concurrentMap(pieces.count) { i in
+            Self.parse(pieces[i].text, trusted: pieces[i].source.trusted, badfilters: badfilters)
+        }
+
+        var stats = PipelineStats()
         var networkByShard: [BlockerShard: [NetworkRule]] = [:]
         var cosmeticByShard: [BlockerShard: [CosmeticRule]] = [:]
         var exceptions = GlobalExceptions()
@@ -76,77 +129,85 @@ public struct FilterPipeline: Sendable {
         var advancedSeen = Set<AdvancedRule>()
         var cosmeticDisabledHosts = Set<String>()
         var scriptsDisabledHosts = Set<String>()
-
-        for source in sources {
-            let parser = RuleParser(trusted: source.trusted)
-            source.text.forEachLine { lineSub in
-                let line = String(lineSub)
-                stats.totalLines += 1
-                if !badfilters.isEmpty, badfilters.contains(line.trimmingCharacters(in: .whitespaces)) {
-                    stats.badfiltered += 1
-                    return
-                }
-                switch parser.parse(line) {
-                case .network(let rule):
-                    stats.networkRules += 1
-                    if rule.isException {
-                        exceptions.add(rule)
-                        let hosts = rule.plainHostPattern.map { [$0] } ?? (rule.pattern.isEmpty ? rule.domains.include : [])
-                        if rule.exceptionScope.contains(.cosmetic) { cosmeticDisabledHosts.formUnion(hosts) }
-                        if rule.exceptionScope.contains(.scripts) { scriptsDisabledHosts.formUnion(hosts) }
-                    } else {
-                        networkByShard[source.shard, default: []].append(rule)
-                    }
-                case .cosmetic(let rule):
-                    stats.cosmeticRules += 1
-                    if rule.isException { exceptions.add(rule) } else { cosmeticByShard[source.shard, default: []].append(rule) }
-                case .advanced(let rule):
-                    stats.advancedRules += 1
-                    if advancedSeen.insert(rule).inserted { advanced.append(rule) }
-                case .unsupported(let reason):
-                    stats.unsupported += 1
-                    stats.unsupportedReasons[reason, default: 0] += 1
-                case .ignored:
-                    break
-                }
+        for (i, piece) in pieces.enumerated() {
+            let chunk = parsed[i]
+            parsed[i] = ParsedChunk()  // freed once merged
+            stats.add(chunk.stats)
+            networkByShard[piece.source.shard, default: []].append(contentsOf: chunk.network)
+            cosmeticByShard[piece.source.shard, default: []].append(contentsOf: chunk.cosmetic)
+            for rule in chunk.networkExceptions {
+                exceptions.add(rule)
+                // `$elemhide` / `$jsinject` / `$document` on a site also turn off advanced rules there.
+                let hosts = rule.plainHostPattern.map { [$0] } ?? (rule.pattern.isEmpty ? rule.domains.include : [])
+                if rule.exceptionScope.contains(.cosmetic) { cosmeticDisabledHosts.formUnion(hosts) }
+                if rule.exceptionScope.contains(.scripts) { scriptsDisabledHosts.formUnion(hosts) }
             }
+            for rule in chunk.cosmeticExceptions { exceptions.add(rule) }
+            for rule in chunk.advanced where advancedSeen.insert(rule).inserted { advanced.append(rule) }
         }
 
-        var shards: [BlockerShard: ShardOutput] = [:]
-        for shard in BlockerShard.allCases {
-            let result = converter.convert(
-                network: networkByShard[shard] ?? [],
-                cosmetic: cosmeticByShard[shard] ?? [],
-                exceptions: exceptions
-            )
-            // A shard with only exceptions blocks nothing; emit an empty list instead.
-            let hasBlocking = !(networkByShard[shard]?.isEmpty ?? true) || !(cosmeticByShard[shard]?.isEmpty ?? true)
-            let rules = hasBlocking ? result.rules : []
-            shards[shard] = ShardOutput(
-                json: try ContentBlockerRule.encode(rules),
-                ruleCount: rules.count,
-                skipped: result.skipped,
-                truncated: result.truncated
-            )
-        }
-
-        let ruleSet = AdvancedRuleSet(
+        let advancedSet = AdvancedRuleSet(
             rules: advanced,
             cosmeticDisabledHosts: cosmeticDisabledHosts.sorted(),
             scriptsDisabledHosts: scriptsDisabledHosts.sorted()
         )
-        return PipelineOutput(shards: shards, advanced: ruleSet, stats: stats)
+        return (stats, networkByShard, cosmeticByShard, exceptions, advancedSet)
+    }
+
+    /// What one piece of a list parsed into, in line order.
+    private struct ParsedChunk {
+        var stats = PipelineStats()
+        var network: [NetworkRule] = []
+        var cosmetic: [CosmeticRule] = []
+        var networkExceptions: [NetworkRule] = []
+        var cosmeticExceptions: [CosmeticRule] = []
+        var advanced: [AdvancedRule] = []
+    }
+
+    private static func parse(_ text: Substring, trusted: Bool, badfilters: Set<String>) -> ParsedChunk {
+        let parser = RuleParser(trusted: trusted)
+        var chunk = ParsedChunk()
+        text.forEachLine { lineSub in
+            let line = lineSub.trimmingWhitespace()
+            chunk.stats.totalLines += 1
+            if !badfilters.isEmpty, badfilters.contains(line) {
+                chunk.stats.badfiltered += 1
+                return
+            }
+            switch parser.parse(trimmed: line) {
+            case .network(let rule):
+                chunk.stats.networkRules += 1
+                if rule.isException {
+                    chunk.networkExceptions.append(rule)
+                } else {
+                    chunk.network.append(rule)
+                }
+            case .cosmetic(let rule):
+                chunk.stats.cosmeticRules += 1
+                if rule.isException { chunk.cosmeticExceptions.append(rule) } else { chunk.cosmetic.append(rule) }
+            case .advanced(let rule):
+                chunk.stats.advancedRules += 1
+                chunk.advanced.append(rule)
+            case .unsupported(let reason):
+                chunk.stats.unsupported += 1
+                chunk.stats.unsupportedReasons[reason, default: 0] += 1
+            case .ignored:
+                break
+            }
+        }
+        return chunk
     }
 
     /// `||ads.example^$script,badfilter` disables `||ads.example^$script` in every list.
     static func collectBadfilters(_ sources: [FilterSource]) -> Set<String> {
         var result = Set<String>()
-        for source in sources where source.text.contains("badfilter") {
-            source.text.forEachLine { raw in
-                let line = raw.trimmingCharacters(in: .whitespaces)
-                guard line.contains("badfilter"), let dollar = line.lastIndex(of: "$") else { return }
+        for source in sources {
+            // Only lines containing `badfilter` matter, so find those instead of reading every line.
+            for raw in source.text.linesContaining("badfilter") {
+                let line = raw.trimmingWhitespace()
+                guard let dollar = line.lastIndex(of: "$") else { continue }
                 let options = line[line.index(after: dollar)...].split(separator: ",")
-                guard options.contains("badfilter") else { return }
+                guard options.contains("badfilter") else { continue }
                 let remaining = options.filter { $0 != "badfilter" }
                 let pattern = line[..<dollar]
                 result.insert(remaining.isEmpty ? String(pattern) : pattern + "$" + remaining.joined(separator: ","))

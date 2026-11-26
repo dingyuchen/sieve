@@ -62,9 +62,104 @@ public struct ContentBlockerRule: Codable, Hashable, Sendable {
         return [ContentBlockerRule(trigger: trigger, action: Action(type: .ignorePreviousRules))]
     }
 
+    /// The rules as compact JSON with sorted keys and unescaped slashes: byte for byte what
+    /// `JSONEncoder` with `[.withoutEscapingSlashes, .sortedKeys]` writes, several times faster.
     public static func encode(_ rules: [ContentBlockerRule]) throws -> Data {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.withoutEscapingSlashes, .sortedKeys]
-        return try encoder.encode(rules)
+        // Large lists are written in parallel pieces, then joined.
+        let pieces = concurrentPieces(count: rules.count, pieceSize: 8192) { range in
+            var out: [UInt8] = []
+            out.reserveCapacity(range.count * 128)
+            for i in range {
+                if i > 0 { out.append(UInt8(ascii: ",")) }
+                rules[i].writeJSON(to: &out)
+            }
+            return out
+        }
+        var data = Data(capacity: pieces.reduce(2) { $0 + $1.count })
+        data.append(UInt8(ascii: "["))
+        for piece in pieces { data.append(contentsOf: piece) }
+        data.append(UInt8(ascii: "]"))
+        return data
+    }
+
+    /// Keys in sorted order, as `.sortedKeys` emits them; nil fields are left out.
+    private func writeJSON(to out: inout [UInt8]) {
+        out.append(contentsOf: #"{"action":{"#.utf8)
+        if let selector = action.selector {
+            out.append(contentsOf: #""selector":"#.utf8)
+            JSONText.appendString(selector, to: &out)
+            out.append(UInt8(ascii: ","))
+        }
+        out.append(contentsOf: #""type":"#.utf8)
+        JSONText.appendString(action.type.rawValue, to: &out)
+        out.append(contentsOf: #"},"trigger":{"#.utf8)
+        var first = true
+        func key(_ name: StaticString) {
+            if !first { out.append(UInt8(ascii: ",")) }
+            first = false
+            out.append(UInt8(ascii: "\""))
+            out.append(contentsOf: UnsafeBufferPointer(start: name.utf8Start, count: name.utf8CodeUnitCount))
+            out.append(contentsOf: #"":"#.utf8)
+        }
+        func array(_ name: StaticString, _ values: [String]?) {
+            guard let values else { return }
+            key(name)
+            JSONText.appendStrings(values, to: &out)
+        }
+        array("if-domain", trigger.ifDomain)
+        array("load-context", trigger.loadContext)
+        array("load-type", trigger.loadType)
+        array("resource-type", trigger.resourceType)
+        array("unless-domain", trigger.unlessDomain)
+        key("url-filter")
+        JSONText.appendString(trigger.urlFilter, to: &out)
+        if let caseSensitive = trigger.urlFilterIsCaseSensitive {
+            key("url-filter-is-case-sensitive")
+            out.append(contentsOf: (caseSensitive ? "true" : "false").utf8)
+        }
+        out.append(contentsOf: "}}".utf8)
+    }
+}
+
+enum JSONText {
+    private static let hex: [UInt8] = Array("0123456789abcdef".utf8)
+
+    /// Appends `values` as a JSON array of strings.
+    static func appendStrings(_ values: [String], to out: inout [UInt8]) {
+        out.append(UInt8(ascii: "["))
+        for (i, value) in values.enumerated() {
+            if i > 0 { out.append(UInt8(ascii: ",")) }
+            appendString(value, to: &out)
+        }
+        out.append(UInt8(ascii: "]"))
+    }
+
+    /// Appends `string` as a JSON string literal, escaped as `JSONEncoder` escapes it with
+    /// `.withoutEscapingSlashes`: quote, backslash and control characters only.
+    static func appendString(_ string: String, to out: inout [UInt8]) {
+        out.append(UInt8(ascii: "\""))
+        var string = string
+        string.withUTF8 { bytes in
+            var start = 0
+            for (i, byte) in bytes.enumerated() where byte < 0x20 || byte == UInt8(ascii: "\"") || byte == UInt8(ascii: "\\") {
+                out.append(contentsOf: UnsafeBufferPointer(rebasing: bytes[start..<i]))
+                start = i + 1
+                out.append(UInt8(ascii: "\\"))
+                switch byte {
+                case UInt8(ascii: "\""), UInt8(ascii: "\\"): out.append(byte)
+                case 0x08: out.append(UInt8(ascii: "b"))
+                case 0x0C: out.append(UInt8(ascii: "f"))
+                case 0x0A: out.append(UInt8(ascii: "n"))
+                case 0x0D: out.append(UInt8(ascii: "r"))
+                case 0x09: out.append(UInt8(ascii: "t"))
+                default:
+                    out.append(contentsOf: "u00".utf8)
+                    out.append(hex[Int(byte >> 4)])
+                    out.append(hex[Int(byte & 0xF)])
+                }
+            }
+            out.append(contentsOf: UnsafeBufferPointer(rebasing: bytes[start...]))
+        }
+        out.append(UInt8(ascii: "\""))
     }
 }

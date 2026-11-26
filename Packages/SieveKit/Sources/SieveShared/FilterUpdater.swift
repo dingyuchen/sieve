@@ -172,7 +172,7 @@ public struct FilterUpdater: FilterCompiling {
     public func build(settings: SieveSettings) throws -> BuildOutput {
         try Task.checkCancellation()
         var sources: [FilterSource] = []
-        var dns = DNSBlocklistBuilder()
+        var dnsTexts: [String] = []
         for list in settings.lists.filter(\.enabled).sorted(by: { $0.id < $1.id }) {
             try Task.checkCancellation()
             guard let data = try? Data(contentsOf: paths.listText(id: list.id)) else { continue }
@@ -181,22 +181,30 @@ public struct FilterUpdater: FilterCompiling {
             case .contentBlocker(let shard):
                 sources.append(FilterSource(id: list.id, text: text, shard: shard))
             case .dns:
-                dns.add(listText: text)
+                dnsTexts.append(text)
             }
         }
         if !settings.userRules.isEmpty {
             sources.append(FilterSource(id: "user-rules", text: settings.userRules, shard: .custom, trusted: true))
-            dns.add(listText: settings.userRules)
+            dnsTexts.append(settings.userRules)
         }
 
-        let output = try FilterPipeline().run(sources: sources)
+        // The DNS list doesn't depend on the conversion, so it's built alongside it. The work
+        // runs on GCD threads, outside this task, so cancellation is checked once both finish.
+        let (converted, dns) = concurrently({ [sources] in
+            Result { try FilterPipeline().run(sources: sources) }
+        }, { [dnsTexts] in
+            var builder = DNSBlocklistBuilder()
+            for text in dnsTexts { builder.add(listText: text) }
+            return (data: builder.build(), domainCount: builder.blockedCount)
+        })
+        let output = try converted.get()
         try Task.checkCancellation()
         let advanced = try output.advanced.encoded()
-        let dnsData = dns.build()
         try Task.checkCancellation()
-        return BuildOutput(shards: output.shards.mapValues(\.json), advanced: advanced, dns: dnsData,
+        return BuildOutput(shards: output.shards.mapValues(\.json), advanced: advanced, dns: dns.data,
                            ruleCounts: output.shards.mapValues(\.ruleCount), advancedRuleCount: output.advanced.rules.count,
-                           dnsDomainCount: dns.blockedCount, truncatedCount: output.shards.values.reduce(0) { $0 + $1.truncated },
+                           dnsDomainCount: dns.domainCount, truncatedCount: output.shards.values.reduce(0) { $0 + $1.truncated },
                            stats: output.stats)
     }
 

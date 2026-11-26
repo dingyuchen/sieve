@@ -50,33 +50,56 @@ public struct SafariConverter: Sendable {
         self.selectorsPerRule = selectorsPerRule
     }
 
-    public func convert(network: [NetworkRule], cosmetic: [CosmeticRule], exceptions: GlobalExceptions) -> SafariConversionResult {
+    /// The exceptions together with their Safari rules. Every shard gets the same exceptions,
+    /// so a build converts them once with `prepare` and passes the result to each shard.
+    struct PreparedExceptions: Sendable {
+        let global: GlobalExceptions
+        var network: [ContentBlockerRule] = []
+        var cosmetic: [ContentBlockerRule] = []
+        var document: [ContentBlockerRule] = []
+        /// Exceptions Safari can't express.
         var skipped = 0
-        var blocks: [ContentBlockerRule] = []
-        var importantBlocks: [ContentBlockerRule] = []
-        var networkExceptions: [ContentBlockerRule] = []
-        var cosmeticExceptions: [ContentBlockerRule] = []
-        var documentExceptions: [ContentBlockerRule] = []
+    }
 
-        for rule in network where !rule.isException {
-            guard let converted = convertNetwork(rule) else { skipped += 1; continue }
-            if rule.isImportant { importantBlocks.append(converted) } else { blocks.append(converted) }
-        }
+    func prepare(_ exceptions: GlobalExceptions) -> PreparedExceptions {
+        var result = PreparedExceptions(global: exceptions)
         for rule in exceptions.network {
             let scope = rule.exceptionScope
             if scope.isSuperset(of: .document) {
-                if let r = convertDocumentException(rule) { documentExceptions.append(r) } else { skipped += 1 }
+                if let r = convertDocumentException(rule) { result.document.append(r) } else { result.skipped += 1 }
                 continue
             }
             if scope.contains(.network) {
-                if let r = convertNetwork(rule) { networkExceptions.append(r) } else { skipped += 1 }
+                if let r = convertNetwork(rule) { result.network.append(r) } else { result.skipped += 1 }
             }
             if scope.contains(.cosmetic) {
-                if let r = convertCosmeticException(rule) { cosmeticExceptions.append(r) } else { skipped += 1 }
+                if let r = convertCosmeticException(rule) { result.cosmetic.append(r) } else { result.skipped += 1 }
             }
         }
+        return result
+    }
 
-        let (generic, specific, cosmeticSkipped) = convertCosmetic(cosmetic, exceptions: exceptions)
+    public func convert(network: [NetworkRule], cosmetic: [CosmeticRule], exceptions: GlobalExceptions) -> SafariConversionResult {
+        convert(network: network, cosmetic: cosmetic, exceptions: prepare(exceptions))
+    }
+
+    func convert(network: [NetworkRule], cosmetic: [CosmeticRule], exceptions: PreparedExceptions) -> SafariConversionResult {
+        var skipped = exceptions.skipped
+        var blocks: [ContentBlockerRule] = []
+        var importantBlocks: [ContentBlockerRule] = []
+        let networkExceptions = exceptions.network
+        let cosmeticExceptions = exceptions.cosmetic
+        let documentExceptions = exceptions.document
+
+        // Each rule converts on its own, so large shards convert in parallel pieces.
+        let blocking = network.filter { !$0.isException }
+        let converted = concurrentPieces(count: blocking.count, pieceSize: 8192) { blocking[$0].map(convertNetwork) }.joined()
+        for (rule, safariRule) in zip(blocking, converted) {
+            guard let safariRule else { skipped += 1; continue }
+            if rule.isImportant { importantBlocks.append(safariRule) } else { blocks.append(safariRule) }
+        }
+
+        let (generic, specific, cosmeticSkipped) = convertCosmetic(cosmetic, exceptions: exceptions.global)
         skipped += cosmeticSkipped
 
         // Exceptions are never truncated; blocking rules give way in reverse priority.
@@ -171,16 +194,21 @@ public struct SafariConverter: Sendable {
         }
     }
 
+    /// Each name `safariTypes(for:)` returns, in sorted order, with the types that map to it.
+    private static let safariTypeNames: [(name: String, types: Set<ResourceType>)] =
+        Set(ResourceType.allCases.flatMap(safariTypes)).sorted().map { name in
+            (name, Set(ResourceType.allCases.filter { safariTypes(for: $0).contains(name) }))
+        }
+
     private func applyResourceTypes(_ rule: NetworkRule, to trigger: inout ContentBlockerRule.Trigger) -> Bool {
         var types = rule.resourceTypes
         if types.isEmpty && !rule.excludedResourceTypes.isEmpty {
             types = Set(ResourceType.allCases).subtracting([.popup, .document]).subtracting(rule.excludedResourceTypes)
         }
         if types.isEmpty { return true }
-        var safari = Set<String>()
-        for type in types { safari.formUnion(Self.safariTypes(for: type)) }
-        if safari.isEmpty { return false }
-        trigger.resourceType = safari.sorted()
+        let names = Self.safariTypeNames.filter { !$0.types.isDisjoint(with: types) }.map(\.name)
+        if names.isEmpty { return false }
+        trigger.resourceType = names
         if types == [.subdocument] { trigger.loadContext = ["child-frame"] }
         if types == [.document] { trigger.loadContext = ["top-frame"] }
         return true
@@ -247,19 +275,20 @@ public struct SafariConverter: Sendable {
     /// Cheap structural check: balanced brackets / parentheses / quotes, ASCII-safe.
     static func isPlausibleSelector(_ selector: String) -> Bool {
         var parens = 0, brackets = 0
-        var quote: Character? = nil
+        var quote: UInt8? = nil
         var escaped = false
-        for c in selector {
+        for c in selector.utf8 {
+            // Skips the escaped character's first byte; the rest of a multi-byte one is never special.
             if escaped { escaped = false; continue }
-            if c == "\\" { escaped = true; continue }
+            if c == UInt8(ascii: "\\") { escaped = true; continue }
             if let q = quote { if c == q { quote = nil }; continue }
             switch c {
-            case "\"", "'": quote = c
-            case "(": parens += 1
-            case ")": parens -= 1; if parens < 0 { return false }
-            case "[": brackets += 1
-            case "]": brackets -= 1; if brackets < 0 { return false }
-            case "{", "}", ";": return false
+            case UInt8(ascii: "\""), UInt8(ascii: "'"): quote = c
+            case UInt8(ascii: "("): parens += 1
+            case UInt8(ascii: ")"): parens -= 1; if parens < 0 { return false }
+            case UInt8(ascii: "["): brackets += 1
+            case UInt8(ascii: "]"): brackets -= 1; if brackets < 0 { return false }
+            case UInt8(ascii: "{"), UInt8(ascii: "}"), UInt8(ascii: ";"): return false
             default: break
             }
         }
