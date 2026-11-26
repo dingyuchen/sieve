@@ -75,6 +75,20 @@ final class DNSBlocklistTests: XCTestCase {
         XCTAssertFalse(list.isBlocked("a.safe.host123.example.com"))
     }
 
+    func testRejectsUnsortedHashes() {
+        for counts in [(UInt32(2), UInt32(0)), (0, 2)] {
+            var data = Data(DNSBlocklist.magic)
+            data.appendLE(DNSBlocklist.version)
+            data.appendLE(counts.0)
+            data.appendLE(counts.1)
+            data.appendLE(UInt64.max)
+            data.appendLE(UInt64.min)
+            XCTAssertThrowsError(try DNSBlocklist(data: data)) { error in
+                XCTAssertEqual(error as? DNSBlocklist.LoadError, .unsorted)
+            }
+        }
+    }
+
     func testRejectsCorruptData() {
         XCTAssertThrowsError(try DNSBlocklist(data: Data("nope".utf8)))
         var data = DNSBlocklistBuilder().build()
@@ -328,7 +342,7 @@ extension DNSPacketTests {
                         } else {
                             expectedPayload = Data(parsed.payload)
                             if let upstreamResponse, upstreamResponse.count >= 12 {
-                                response = Array(upstreamResponse)
+                                response = Array(parsed.payload.prefix(2)) + Array(upstreamResponse.dropFirst(2))
                             } else {
                                 expectedFailedName = query.name
                                 response = query.serverFailure(original: parsed.payload)
@@ -357,7 +371,7 @@ extension DNSPacketTests {
 }
 
 final class DoHTransportTests: XCTestCase {
-    func testPrewarmUsesDoHOnStartAndUpstreamChange() {
+    func testExplicitWarmupUsesCurrentDoHUpstream() {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [WarmupURLProtocol.self]
         let initial = URL(string: "https://first.example/dns-query")!
@@ -377,10 +391,12 @@ final class DoHTransportTests: XCTestCase {
         }
         defer { WarmupURLProtocol.onRequest = nil }
 
-        let transport = DoHTransport(upstream: initial, prewarm: true, configuration: configuration)
+        let transport = DoHTransport(upstream: initial, configuration: configuration)
         defer { transport.invalidateAndCancel() }
+        transport.warmConnection()
         wait(for: [startup], timeout: 2)
         transport.upstream = changed
+        transport.warmConnection()
         wait(for: [upstreamChange], timeout: 2)
     }
 }

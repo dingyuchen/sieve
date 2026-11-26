@@ -4,7 +4,7 @@ import Foundation
 ///
 /// Network extensions are limited to ~50 MB of memory, so domains are stored as
 /// sorted 64-bit FNV-1a hashes (8 bytes each: 1M domains ≈ 8 MB) and the file is
-/// memory-mapped. Lookups use a prefix index on large lists and binary-search each suffix.
+/// memory-mapped. Lookups use a prefix index and binary-search each suffix.
 ///
 /// Layout (little endian):
 ///   "SVDN" | u32 version | u32 blockedCount | u32 allowedCount | u64[blocked] | u64[allowed]
@@ -22,7 +22,7 @@ public struct DNSBlocklist: Sendable {
     public let blockedCount: Int
     public let allowedCount: Int
 
-    public enum LoadError: Error { case badHeader, truncated }
+    public enum LoadError: Error { case badHeader, truncated, unsorted }
 
     public init(data: Data) throws {
         guard data.count >= Self.headerSize, Array(data.prefix(4)) == Self.magic else { throw LoadError.badHeader }
@@ -31,28 +31,31 @@ public struct DNSBlocklist: Sendable {
         allowedCount = Int(data.readUInt32LE(at: 12))
         guard data.count == Self.headerSize + 8 * (blockedCount + allowedCount) else { throw LoadError.truncated }
         self.data = data
-        // Bound the binary search to a bucket for large, sorted lists.
-        if blockedCount >= 4 * Self.bucketCount {
-            let count = blockedCount
-            blockedBuckets = data.withUnsafeBytes { bytes in
-                var bounds = [Int](repeating: count, count: Self.bucketCount + 1)
-                var bucket = 0
-                var previous: UInt64 = 0
-                for index in 0..<count {
-                    let hash = Self.hash(at: index, offset: Self.headerSize, in: bytes)
-                    // Older loaders accept out-of-order data. Keep their search for it.
-                    guard hash >= previous else { return [] }
-                    previous = hash
-                    let prefix = Self.bucket(for: hash)
-                    while bucket <= prefix {
-                        bounds[bucket] = index
-                        bucket += 1
-                    }
+        let count = blockedCount
+        let allowed = allowedCount
+        blockedBuckets = try data.withUnsafeBytes { bytes in
+            // bounds[b] is the first index whose top 12 bits are ≥ b.
+            var bounds = [Int](repeating: count, count: Self.bucketCount + 1)
+            var bucket = 0
+            var previous: UInt64 = 0
+            for index in 0..<count {
+                let hash = Self.hash(at: index, offset: Self.headerSize, in: bytes)
+                guard hash >= previous else { throw LoadError.unsorted }
+                previous = hash
+                let prefix = Self.bucket(for: hash)
+                while bucket <= prefix {
+                    bounds[bucket] = index
+                    bucket += 1
                 }
-                return bounds
             }
-        } else {
-            blockedBuckets = []
+            previous = 0
+            let allowedOffset = Self.headerSize + 8 * count
+            for index in 0..<allowed {
+                let hash = Self.hash(at: index, offset: allowedOffset, in: bytes)
+                guard hash >= previous else { throw LoadError.unsorted }
+                previous = hash
+            }
+            return bounds
         }
     }
 
@@ -81,8 +84,8 @@ public struct DNSBlocklist: Sendable {
             return blockedBuckets.withUnsafeBufferPointer { buckets in
                 for hash in hashes {
                     let bucket = Self.bucket(for: hash)
-                    let low = buckets.isEmpty ? 0 : buckets[bucket]
-                    let high = buckets.isEmpty ? blockedCount : buckets[bucket + 1]
+                    let low = buckets[bucket]
+                    let high = buckets[bucket + 1]
                     if Self.contains(hash, offset: Self.headerSize, in: bytes, low: low, high: high) {
                         return true
                     }

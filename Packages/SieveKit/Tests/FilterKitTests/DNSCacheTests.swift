@@ -65,6 +65,22 @@ final class DNSCacheTests: XCTestCase {
         }
     }
 
+    func testUnusualNamesBypassCacheAndCoalescing() {
+        run { fixture in
+            let first = fixture.query(id: 1, name: "Te.St")
+            let second = fixture.query(id: 2, name: "te.st")
+            XCTAssertEqual(fixture.handle(first), .forwarded)
+            XCTAssertEqual(fixture.handle(second), .forwarded)
+            XCTAssertEqual(fixture.transport.sends, 2)
+            fixture.transport.complete(answer(first))
+            fixture.transport.complete(answer(first))
+            XCTAssertEqual(fixture.replies.last?.payload[1], 2)
+            XCTAssertEqual(fixture.replies.last?.payload[12..<18], second.payload[12..<18])
+            XCTAssertEqual(fixture.handle(first), .forwarded)
+            XCTAssertEqual(fixture.transport.sends, 3)
+        }
+    }
+
     func testQueryFlagsTypeAndClassSeparateCacheAndFlights() {
         run { fixture in
             let query = fixture.query()

@@ -22,6 +22,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     /// Which dns.bin file is loaded (file number + modification date), so a replacement whose
     /// change notification was missed (e.g. the app was killed first) is still picked up.
     private var loadedBlocklistIdentity: String?
+    private var isRunning = false
     private var observations: [DarwinNotification.Observation] = []
     private var statsTimer: DispatchSourceTimer?
     private var pendingQueries = 0
@@ -31,19 +32,25 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         queue.sync {
             // Subscribe before reading settings so a concurrent change triggers a reload.
             observations = [
-                DarwinNotification.dnsBlocklistChanged.observe { [weak self] in self?.queue.async { self?.reloadBlocklist() } },
+                DarwinNotification.dnsBlocklistChanged.observe { [weak self] in self?.queue.async {
+                    guard let self, self.isRunning else { return }
+                    self.reloadBlocklist()
+                } },
                 DarwinNotification.settingsChanged.observe { [weak self] in self?.queue.async { self?.reloadSettings() } },
             ]
             let saved = try? SettingsStore().load()
+            // A restart can reuse the last settings if the store is temporarily unavailable.
             let upstream = saved?.dnsUpstream.url ?? transport?.upstream ?? DNSUpstream.cloudflare.url
             let blocklist = handler?.blocklist ?? .empty
             let allowlist = saved?.allowlistSet ?? handler?.allowlist ?? []
             transport?.invalidateAndCancel()
-            transport = DoHTransport(upstream: upstream, prewarm: true)
+            transport = DoHTransport(upstream: upstream)
+            transport.warmConnection()
             handler = DNSPacketHandler(queue: queue, blocklist: blocklist, allowlist: allowlist,
                                        transport: transport) { name, error in
                 NSLog("Sieve DNS: upstream failed for \(name): \(error?.localizedDescription ?? "bad response")")
             }
+            isRunning = true
             reloadBlocklistIfReplaced()
         }
 
@@ -64,6 +71,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     override func stopTunnel(with reason: NEProviderStopReason) async {
         statsTimer?.cancel()
         queue.sync {
+            isRunning = false
             observations = []
             flushStats()
             transport?.invalidateAndCancel()
@@ -89,11 +97,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func reloadSettings() {
         // Exemptions live only in settings (not in dns.bin), so a failed read must not drop
         // them: keep the last settings read successfully.
-        guard !observations.isEmpty, let settings = try? SettingsStore().load() else { return }
+        guard isRunning, let settings = try? SettingsStore().load() else { return }
         handler.allowlist = settings.allowlistSet
         if transport.upstream != settings.dnsUpstream.url {
             transport.upstream = settings.dnsUpstream.url
             handler.clearCache()
+            transport.warmConnection()
         }
         // Also pick up replacements whose change notification was missed.
         reloadBlocklistIfReplaced()

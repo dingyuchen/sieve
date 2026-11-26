@@ -8,7 +8,7 @@ import Foundation
 //       Time conversion, DNS build and a full update over DIR's lists, then WebKit
 //       compilation of the resulting shards (slow: --webkit-iterations 0 skips it).
 //   sievebench dns --root DIR [--queries N] [--iterations N] [--warmup N] [--rtt-ms MS] [--ttl-s SECONDS]
-//                 [--real-upstream URL] [--real-queries N] [--real-rounds N] [--real-warm-lead-ms N] [--transport VARIANTS] [--out FILE]
+//                 [--real-upstream URL] [--real-queries N] [--real-rounds N] [--real-warm-lead-ms N] [--transport baseline,warm] [--out FILE]
 //       Time DNS packet handling with local, simulated and optional live upstream replies.
 //   sievebench report --head FILE... [--base FILE...] [--download FILE]
 //                     [--base-label TEXT] [--head-label TEXT] [--threshold PERCENT] [--alpha P] [--note TEXT]

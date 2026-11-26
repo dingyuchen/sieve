@@ -1,4 +1,4 @@
-import FilterKit
+@_spi(Benchmark) import FilterKit
 import Foundation
 import SieveShared
 
@@ -46,7 +46,7 @@ func benchmarkDNS(_ args: Arguments) throws {
     let realRounds = try args.int("real-rounds", default: 5)
     let realWarmLeadMS = try args.int("real-warm-lead-ms", default: 100)
     guard realWarmLeadMS >= 0 else { throw BenchError("--real-warm-lead-ms must be nonnegative") }
-    let variantNames = (args.one("transport") ?? "baseline,warm,h3,single,lean,warm-h3")
+    let variantNames = (args.one("transport") ?? "baseline,warm")
         .split(separator: ",", omittingEmptySubsequences: false)
     let variants = try variantNames.map { name in
         guard let variant = DNSColdVariant(rawValue: String(name)) else {
@@ -152,11 +152,7 @@ func benchmarkDNS(_ args: Arguments) throws {
 }
 
 private enum DNSColdVariant: String {
-    case baseline, warm, h3, single, lean
-    case warmH3 = "warm-h3"
-
-    var warmsConnection: Bool { self == .warm || self == .warmH3 }
-    var racesHTTP3: Bool { self == .h3 || self == .warmH3 }
+    case baseline, warm
 }
 
 private struct DNSColdRound: Encodable {
@@ -195,63 +191,6 @@ private final class DNSMetrics: NSObject, URLSessionTaskDelegate, @unchecked Sen
     }
 }
 
-/// Mirrors the production baseline so the benchmark can also build against earlier versions of FilterKit.
-private final class DNSColdTransport: DNSTransport {
-    let metrics = DNSMetrics()
-    private let session: URLSession
-    private let upstream: URL
-    private let variant: DNSColdVariant
-    private let template: URLRequest
-
-    init(upstream: URL, variant: DNSColdVariant) {
-        self.upstream = upstream
-        self.variant = variant
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 5
-        configuration.httpMaximumConnectionsPerHost = variant == .single ? 1 : 4
-        configuration.waitsForConnectivity = false
-        if variant == .lean {
-            configuration.urlCache = nil
-            configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-            configuration.httpCookieStorage = nil
-            configuration.httpShouldSetCookies = false
-        }
-        template = Self.request(for: upstream, racesHTTP3: variant.racesHTTP3)
-        session = URLSession(configuration: configuration, delegate: metrics, delegateQueue: nil)
-    }
-
-    private static func request(for url: URL, racesHTTP3: Bool) -> URLRequest {
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/dns-message", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/dns-message", forHTTPHeaderField: "Accept")
-        if racesHTTP3 { request.assumesHTTP3Capable = true }
-        return request
-    }
-
-    func send(_ query: Data, completion: @escaping (Data?, Error?) -> Void) {
-        task(for: query, completion: completion).resume()
-    }
-
-    func warmConnection() {
-        let query = queryPayload(index: 0, name: "example.com", type: DNSQuery.typeA)
-        let task = task(for: Data(query)) { _, _ in }
-        task.taskDescription = "warmup"
-        task.resume()
-    }
-
-    private func task(for query: Data, completion: @escaping (Data?, Error?) -> Void) -> URLSessionDataTask {
-        var request = variant == .lean ? template : Self.request(for: upstream, racesHTTP3: variant.racesHTTP3)
-        request.httpBody = query
-        return session.dataTask(with: request) { data, response, error in
-            let ok = (response as? HTTPURLResponse)?.statusCode == 200
-            completion(ok ? data : nil, error)
-        }
-    }
-
-    func invalidateAndCancel() { session.invalidateAndCancel() }
-}
-
 private func benchmarkColdDNS(upstream: URL, rounds: Int, variants: [DNSColdVariant], leadMS: Int, queue: DispatchQueue,
                               blocklist: DNSBlocklist, allowlist: Set<String>) throws -> [String: [DNSColdRound]] {
     let domains = popularDomains.split(whereSeparator: \.isWhitespace).map(String.init)
@@ -267,10 +206,11 @@ private func benchmarkColdDNS(upstream: URL, rounds: Int, variants: [DNSColdVari
     log("  real-cold: \(rounds) rounds/variant, \(packets.count) distinct queries/round, \(leadMS) ms startup lead")
     for _ in 0..<rounds {
         for variant in variants {
-            let transport = DNSColdTransport(upstream: upstream, variant: variant)
+            let metrics = DNSMetrics()
+            let transport = DoHTransport(upstream: upstream, metricsDelegate: metrics)
             defer { transport.invalidateAndCancel() }
             let replay = DNSReplay(queue: queue, blocklist: blocklist, allowlist: allowlist, transport: transport)
-            if variant.warmsConnection { transport.warmConnection() }
+            if variant == .warm { transport.warmConnection() }
             if leadMS > 0 { Thread.sleep(forTimeInterval: Double(leadMS) / 1_000) }
             let first = replay.run(packets, count: 1)
             let remaining = replay.run(rest, count: rest.count)
@@ -278,7 +218,7 @@ private func benchmarkColdDNS(upstream: URL, rounds: Int, variants: [DNSColdVari
                 throw BenchError("real-cold did not forward every query")
             }
             results[variant.rawValue, default: []].append(
-                DNSColdRound(first: first, rest: remaining, metrics: transport.metrics.snapshot))
+                DNSColdRound(first: first, rest: remaining, metrics: metrics.snapshot))
         }
     }
     for variant in variants {
@@ -378,8 +318,9 @@ private final class DNSReplay {
                 let sent = DispatchTime.now().uptimeNanoseconds
                 let outcome = handler.handle(packet) { reply, family in
                     samples[index] = Double(DispatchTime.now().uptimeNanoseconds - sent) / 1_000_000
-                    let flags = family == .ipv4 ? 31 : 51
-                    if reply[flags] & 15 == 2 { failures += 1 }
+                    let ipHeaderSize = family == .ipv4 ? 20 : 40
+                    let dnsFlagsLowByte = ipHeaderSize + 8 + 3  // UDP header, then DNS ID and high flags byte.
+                    if reply[dnsFlagsLowByte] & 15 == 2 { failures += 1 }
                     pending.leave()
                 }
                 precondition(outcome != .ignored, "invalid DNS trace packet")

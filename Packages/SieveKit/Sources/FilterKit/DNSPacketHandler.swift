@@ -22,8 +22,7 @@ public final class DNSPacketHandler {
             var hashes = Set<UInt64>()
             var lengths: UInt64 = 0
             for domain in domains {
-                // Set<String> matches canonically equivalent spellings.
-                let bytes = domain.precomposedStringWithCanonicalMapping.utf8
+                let bytes = domain.utf8
                 lengths |= 1 << (bytes.count & 63)
                 hashes.insert(fnv1a64(bytes))
             }
@@ -48,12 +47,12 @@ public final class DNSPacketHandler {
 
     private final class Flight {
         let name: Data
-        let options: UInt64
+        let fields: DNSCacheKeyFields
         var waiters: [Waiter]
 
-        init(name: Data, options: UInt64, waiters: [Waiter]) {
+        init(name: Data, fields: DNSCacheKeyFields, waiters: [Waiter]) {
             self.name = name
-            self.options = options
+            self.fields = fields
             self.waiters = waiters
         }
     }
@@ -97,48 +96,46 @@ public final class DNSPacketHandler {
                 return .ignored
             }
 
-            return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: DNSWireQuestion.scratchCapacity) { scratch in
-                guard let question = DNSWireQuestion(bytes, payload: packet.payloadRange, scratch: scratch) else {
+            return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: DecodedName.scratchCapacity) { scratch in
+                var decodedName: DecodedName?
+                guard let question = DNSWireQuestion(bytes, payload: packet.payloadRange, scratch: scratch,
+                                                     decodedName: &decodedName) else {
                     return .ignored
                 }
 
                 if blocklist.blockedCount > 0 {
                     let blocked: Bool
-                    if let length = question.nameLength {
-                        blocked = shouldBlock(scratch, nameLength: length, labelCount: question.labelCount)
+                    if let decodedName {
+                        blocked = shouldBlock(decodedName)
                     } else {
                         guard let query = DNSQuery(Array(bytes[packet.payloadRange])) else { return .ignored }
                         blocked = shouldBlock(query.name)
                     }
                     if blocked {
-                        reply(question.reply(to: bytes, packet: packet, blocked: true), packet.family)
+                        reply(question.blockedReply(to: bytes, packet: packet), packet.family)
                         return .blocked
                     }
                 }
 
                 let waiter = Waiter(original: data, packet: packet, question: question, reply: reply)
-                return resolveQuestion(bytes, waiter: waiter, scratch: scratch)
+                return answerOrForward(bytes, waiter: waiter, decodedName: decodedName)
             }
         }
     }
 
-    private func shouldBlock(_ scratch: UnsafeMutableBufferPointer<UInt8>, nameLength: Int,
-                             labelCount: Int) -> Bool {
-        withUnsafeTemporaryAllocation(of: UInt64.self, capacity: DNSWireQuestion.labelCapacity) { hashes in
-            let name = scratch.baseAddress!
-            let offsets = name.advanced(by: DNSWireQuestion.nameCapacity)
-            for index in 0..<labelCount {
-                let start = Int(offsets[index])
-                let suffix = UnsafeBufferPointer(start: name + start, count: nameLength - start)
+    private func shouldBlock(_ name: DecodedName) -> Bool {
+        withUnsafeTemporaryAllocation(of: UInt64.self, capacity: DecodedName.labelCapacity) { hashes in
+            guard name.forEachSuffix({ index, suffix in
                 let hash = fnv1a64(suffix)
-                // The length mask skips most set probes. Confirm hash matches with the original set.
+                // Most suffixes can skip a set probe based on their length.
                 if allowlistIndex.lengths & (1 << (suffix.count & 63)) != 0, allowlistIndex.hashes.contains(hash),
                    allowlist.contains(String(decoding: suffix, as: UTF8.self)) {
                     return false
                 }
                 hashes[index] = hash
-            }
-            return blocklist.isBlocked(hashes: UnsafeBufferPointer(start: hashes.baseAddress, count: labelCount))
+                return true
+            }) else { return false }
+            return blocklist.isBlocked(hashes: UnsafeBufferPointer(start: hashes.baseAddress, count: name.labelCount))
         }
     }
 
@@ -149,96 +146,85 @@ public final class DNSPacketHandler {
         return blocklist.isBlocked(name)
     }
 
-    private func resolveQuestion(_ bytes: UnsafeRawBufferPointer, waiter: Waiter,
-                                 scratch: UnsafeMutableBufferPointer<UInt8>) -> Outcome {
+    private func answerOrForward(_ bytes: UnsafeRawBufferPointer, waiter: Waiter,
+                                 decodedName: DecodedName?) -> Outcome {
         let question = waiter.question
-        let packet = waiter.packet
-        let reader = DNSRecordReader(bytes: bytes, start: question.start, end: packet.payloadRange.upperBound)
-        guard let options = reader.queryOptions(question: question) else {
-            forwardDirect(bytes, waiter: waiter)
+        let reader = DNSRecordReader(bytes: bytes, start: question.start, end: waiter.packet.payloadRange.upperBound)
+        guard let decodedName, let flags = reader.cacheKeyFlags(for: question) else {
+            forwardUncached(bytes, waiter: waiter)
             return .forwarded
         }
-        let attributes = UInt64(options) << 32 | UInt64(question.type) << 16
-            | UInt64(bytes.uint16BE(at: question.end - 2))
-        if let length = question.nameLength {
-            return resolve(bytes, waiter: waiter, name: UnsafeRawBufferPointer(start: scratch.baseAddress, count: length),
-                           attributes: attributes)
-        }
-        // Ordinary names use dotted labels in scratch. Encode unusual labels in
-        // their wire form so a literal dot cannot alias a label separator.
-        let wireName = bytes[(question.start + 12)..<(question.end - 4)]
-        guard wireName.count <= 255 else {
-            forwardDirect(bytes, waiter: waiter)
-            return .forwarded
-        }
-        for (index, byte) in wireName.enumerated() {
-            scratch[index] = (65...90).contains(byte) ? byte + 32 : byte
-        }
-        return resolve(bytes, waiter: waiter,
-                       name: UnsafeRawBufferPointer(start: scratch.baseAddress, count: wireName.count),
-                       attributes: attributes | (1 << 63))
+        let fields = DNSCacheKeyFields(flags: flags, type: question.type, qclass: bytes.uint16BE(at: question.end - 2))
+        return lookUpCache(bytes, waiter: waiter, name: decodedName.bytes, fields: fields)
     }
 
-    private func forwardDirect(_ bytes: UnsafeRawBufferPointer, waiter: Waiter) {
+    private func forwardUncached(_ bytes: UnsafeRawBufferPointer, waiter: Waiter) {
         send(Data(bytes[waiter.packet.payloadRange])) { handler, response, error in
-            handler.finishForward(response, error: error, waiter: waiter)
+            if let response, handler.isValidAnswer(response, for: waiter) {
+                handler.writeAnswer(response, to: waiter)
+            } else {
+                handler.writeServerFailure(to: waiter, error: error)
+            }
         }
     }
 
-    private func nameMatches(_ stored: Data, _ name: UnsafeRawBufferPointer) -> Bool {
-        stored.count == name.count && stored.withUnsafeBytes {
-            memcmp($0.baseAddress!, name.baseAddress!, name.count) == 0
+    private func flight(name: UnsafeRawBufferPointer, fields: DNSCacheKeyFields, hash: Int) -> Flight? {
+        guard let flight = flights[hash], fields.matches(flight.fields, name: name, storedName: flight.name) else {
+            return nil
         }
+        return flight
     }
 
-    private func resolve(_ bytes: UnsafeRawBufferPointer, waiter: Waiter, name: UnsafeRawBufferPointer,
-                         attributes: UInt64) -> Outcome {
+    private func lookUpCache(_ bytes: UnsafeRawBufferPointer, waiter: Waiter, name: UnsafeRawBufferPointer,
+                             fields: DNSCacheKeyFields) -> Outcome {
+        // Hash and verify the scratch bytes directly to avoid allocating Data for every lookup.
         var hasher = Hasher()
-        hasher.combine(attributes)
+        hasher.combine(fields)
         hasher.combine(bytes: name)
         let hash = hasher.finalize()
-        let entry = cache.entries[hash]
-        // The hash indexes the table. Always verify the complete key before sharing.
-        if let entry, entry.options == attributes,
-           nameMatches(entry.name, name) {
+        if let entry = cache.entry(name: name, fields: fields, hash: hash) {
             let time = now()
             if time < entry.staleUntil {
-                let ttl = time < entry.expiry ? UInt32(time.duration(to: entry.expiry).components.seconds) : 10
-                finishForward(entry.response.data, error: nil, waiter: waiter, rewriteID: true, cached: entry.response, ttl: ttl)
+                let ttl = time < entry.expiry ? UInt32(time.duration(to: entry.expiry).components.seconds)
+                    : DNSResponseCache.staleAnswerTTL
+                writeAnswer(entry.response.data, to: waiter, ttl: (entry.response, ttl))
                 if time >= entry.expiry, flights[hash] == nil, cache.entries[hash] === entry {
-                    startFlight(bytes, waiter: waiter, hash: hash, name: entry.name, attributes: attributes, refresh: true)
+                    startFlight(payload: Data(bytes[waiter.packet.payloadRange]), hash: hash, name: entry.name,
+                                fields: fields, waiters: [])
                 }
                 return .cached
             }
             cache.remove(entry)
         }
-        let flight = flights[hash]
-        if let flight, flight.options == attributes,
-           nameMatches(flight.name, name) {
+        if let flight = flight(name: name, fields: fields, hash: hash) {
             flight.waiters.append(waiter)
-        } else if flight != nil || cache.entries[hash] != nil {
-            forwardDirect(bytes, waiter: waiter)
+        } else if flights[hash] != nil {
+            forwardUncached(bytes, waiter: waiter)
         } else {
-            startFlight(bytes, waiter: waiter, hash: hash, name: Data(name), attributes: attributes, refresh: false)
+            startFlight(payload: Data(bytes[waiter.packet.payloadRange]), hash: hash, name: Data(name),
+                        fields: fields, waiters: [waiter])
         }
         return .forwarded
     }
 
-    private func startFlight(_ bytes: UnsafeRawBufferPointer, waiter: Waiter, hash: Int, name: Data,
-                             attributes: UInt64, refresh: Bool) {
-        let flight = Flight(name: name, options: attributes, waiters: refresh ? [] : [waiter])
+    private func startFlight(payload: Data, hash: Int, name: Data, fields: DNSCacheKeyFields, waiters: [Waiter]) {
+        let flight = Flight(name: name, fields: fields, waiters: waiters)
         flights[hash] = flight
-        send(Data(bytes[waiter.packet.payloadRange])) { handler, response, error in
+        send(payload) { handler, response, error in
             if handler.flights[hash] === flight {
                 handler.flights.removeValue(forKey: hash)
                 if let response, let cached = DNSCachedResponse(response) {
                     let expiry = handler.now().advanced(by: .seconds(cached.lifetime))
-                    handler.cache.insert(.init(hash: hash, name: flight.name, options: flight.options,
+                    handler.cache.insert(.init(hash: hash, name: flight.name, fields: flight.fields,
                                             response: cached, expiry: expiry))
                 }
             }
             for waiter in flight.waiters {
-                handler.finishForward(response, error: error, waiter: waiter, rewriteID: true)
+                if let response, handler.isValidAnswer(response, for: waiter) {
+                    handler.writeAnswer(response, to: waiter)
+                } else {
+                    handler.writeServerFailure(to: waiter, error: error)
+                }
             }
         }
     }
@@ -246,6 +232,7 @@ public final class DNSPacketHandler {
     private func send(_ payload: Data, finish: @escaping (DNSPacketHandler, Data?, Error?) -> Void) {
         transport.send(payload) { [weak self] response, error in
             guard let self else { return }
+            // Synchronous transports in tests and sievebench complete inline on this queue.
             if DispatchQueue.getSpecific(key: self.queueKey) == true {
                 finish(self, response, error)
             } else {
@@ -254,35 +241,62 @@ public final class DNSPacketHandler {
         }
     }
 
-    private func finishForward(_ response: Data?, error: Error?, waiter: Waiter,
-                               rewriteID: Bool = false, cached: DNSCachedResponse? = nil, ttl: UInt32 = 0) {
-        let packet = waiter.packet
-        let question = waiter.question
+    private func isValidAnswer(_ payload: Data, for waiter: Waiter) -> Bool {
+        let maxPayload = Int(UInt16.max) - (waiter.packet.family == .ipv4 ? 28 : 8)
+        return (DNSWire.headerSize...maxPayload).contains(payload.count)
+    }
+
+    private func writeAnswer(_ payload: Data, to waiter: Waiter, ttl: (DNSCachedResponse, UInt32)? = nil) {
         let result = waiter.original.withUnsafeBytes { bytes in
-            let maxPayload = Int(UInt16.max) - (packet.family == .ipv4 ? 28 : 8)
-            if let response, (12...maxPayload).contains(response.count) {
-                return response.withUnsafeBytes { payload in
-                    packet.reply(to: bytes, payloadCount: payload.count) { out in
-                        out.copyMemory(from: payload)
-                        if rewriteID {
-                            out.putBE(bytes.uint16BE(at: question.start), at: 0)
-                            // A shared answer echoes this query's spelling of the name (0x20 case).
-                            let nameCount = question.end - 4 - (question.start + 12)
-                            if out.count >= 12 + nameCount, (0..<nameCount).allSatisfy({
-                                let asked = bytes[question.start + 12 + $0], echoed = out[12 + $0]
-                                return asked | 0x20 == echoed | 0x20
-                            }) {
-                                out.copy(from: bytes, at: question.start + 12, to: 12, count: nameCount)
-                            }
-                        }
-                        cached?.rewriteTTLs(in: out, to: ttl)
+            payload.withUnsafeBytes { payload in
+                waiter.packet.reply(to: bytes, payloadCount: payload.count) { out in
+                    out.copyMemory(from: payload)
+                    out.putBE(bytes.uint16BE(at: waiter.question.start), at: 0)
+                    echoQuestionSpelling(from: bytes, question: waiter.question, to: out)
+                    if let (cached, seconds) = ttl {
+                        cached.rewriteTTLs(in: out, to: seconds)
                     }
                 }
             }
+        }
+        waiter.reply(result, waiter.packet.family)
+    }
+
+    // Resolvers using 0x20 randomization validate the exact spelling of the echoed name.
+    private func echoQuestionSpelling(from bytes: UnsafeRawBufferPointer, question: DNSWireQuestion,
+                                      to out: UnsafeMutableRawBufferPointer) {
+        let nameStart = question.start + DNSWire.headerSize
+        let nameCount = question.end - 4 - nameStart
+        guard out.count >= DNSWire.headerSize + nameCount else { return }
+        let asked = bytes.baseAddress! + nameStart
+        let echoed = out.baseAddress! + DNSWire.headerSize
+        guard memcmp(asked, echoed, nameCount) != 0 else { return }
+        var labelStart = 0
+        while labelStart < nameCount {
+            let length = asked.load(fromByteOffset: labelStart, as: UInt8.self)
+            guard length == echoed.load(fromByteOffset: labelStart, as: UInt8.self) else { return }
+            let labelEnd = labelStart + 1 + Int(length)
+            for index in (labelStart + 1)..<labelEnd {
+                let original = asked.load(fromByteOffset: index, as: UInt8.self)
+                let answer = echoed.load(fromByteOffset: index, as: UInt8.self)
+                if original == answer { continue }
+                let lower = original | 0x20
+                guard lower == answer | 0x20, (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(lower) else {
+                    return
+                }
+            }
+            labelStart = labelEnd
+        }
+        out.copy(from: bytes, at: nameStart, to: DNSWire.headerSize, count: nameCount)
+    }
+
+    private func writeServerFailure(to waiter: Waiter, error: Error?) {
+        let packet = waiter.packet
+        let result = waiter.original.withUnsafeBytes { bytes in
             if let query = DNSQuery(Array(bytes[packet.payloadRange])) {
                 upstreamFailed(query.name, error)
             }
-            return question.reply(to: bytes, packet: packet, blocked: false)
+            return waiter.question.serverFailureReply(to: bytes, packet: packet)
         }
         waiter.reply(result, packet.family)
     }
@@ -291,35 +305,35 @@ public final class DNSPacketHandler {
 /// RFC 8484 DNS-over-HTTPS using POST and application/dns-message.
 public final class DoHTransport: DNSTransport {
     /// Update on the same serial queue that calls send.
-    public var upstream: URL {
-        didSet {
-            if prewarm, upstream != oldValue { warmConnection() }
-        }
-    }
+    public var upstream: URL
     private let session: URLSession
-    private let prewarm: Bool
 
-    public convenience init(upstream: URL, prewarm: Bool = false) {
+    public convenience init(upstream: URL) {
+        self.init(upstream: upstream, metricsDelegate: nil)
+    }
+
+    @_spi(Benchmark)
+    public convenience init(upstream: URL, metricsDelegate: URLSessionTaskDelegate?) {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 5
         configuration.httpMaximumConnectionsPerHost = 4
         configuration.waitsForConnectivity = false
-        self.init(upstream: upstream, prewarm: prewarm, configuration: configuration)
+        self.init(upstream: upstream, configuration: configuration, metricsDelegate: metricsDelegate)
     }
 
-    init(upstream: URL, prewarm: Bool, configuration: URLSessionConfiguration) {
+    init(upstream: URL, configuration: URLSessionConfiguration, metricsDelegate: URLSessionTaskDelegate? = nil) {
         self.upstream = upstream
-        self.prewarm = prewarm
-        session = URLSession(configuration: configuration)
-        if prewarm { warmConnection() }
+        session = URLSession(configuration: configuration, delegate: metricsDelegate, delegateQueue: nil)
     }
 
-    private func warmConnection() {
+    public func warmConnection() {
         // A single example.com A query opens the same connection used by forwarded
         // queries. Its response is discarded and never enters the handler's cache.
         let query = Data([0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7]
                          + Array("example".utf8) + [3] + Array("com".utf8) + [0, 0, 1, 0, 1])
-        send(query) { _, _ in }
+        let task = makeTask(for: query) { _, _ in }
+        task.taskDescription = "warmup"
+        task.resume()
     }
 
     public func invalidateAndCancel() {
@@ -327,14 +341,18 @@ public final class DoHTransport: DNSTransport {
     }
 
     public func send(_ query: Data, completion: @escaping (Data?, Error?) -> Void) {
+        makeTask(for: query, completion: completion).resume()
+    }
+
+    private func makeTask(for query: Data, completion: @escaping (Data?, Error?) -> Void) -> URLSessionDataTask {
         var request = URLRequest(url: upstream)
         request.httpMethod = "POST"
         request.setValue("application/dns-message", forHTTPHeaderField: "Content-Type")
         request.setValue("application/dns-message", forHTTPHeaderField: "Accept")
         request.httpBody = query
-        session.dataTask(with: request) { data, response, error in
+        return session.dataTask(with: request) { data, response, error in
             let ok = (response as? HTTPURLResponse)?.statusCode == 200
             completion(ok ? data : nil, error)
-        }.resume()
+        }
     }
 }
