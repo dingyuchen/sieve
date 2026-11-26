@@ -92,8 +92,14 @@ public struct SafariConverter: Sendable {
         let cosmeticExceptions = converted.cosmetic
         let documentExceptions = converted.document
 
-        for rule in network where !rule.isException {
-            guard let converted = convertNetwork(rule) else { skipped += 1; continue }
+        // Each rule converts on its own, so large shards convert in parallel pieces.
+        let blocking = network.filter { !$0.isException }
+        let pieceSize = 8192
+        let pieces = concurrentMap((blocking.count + pieceSize - 1) / pieceSize) { piece in
+            blocking[(piece * pieceSize)..<min(blocking.count, (piece + 1) * pieceSize)].map(convertNetwork)
+        }
+        for (rule, converted) in zip(blocking, pieces.joined()) {
+            guard let converted else { skipped += 1; continue }
             if rule.isImportant { importantBlocks.append(converted) } else { blocks.append(converted) }
         }
 
@@ -192,16 +198,22 @@ public struct SafariConverter: Sendable {
         }
     }
 
+    /// Every name `safariTypes(for:)` returns, sorted.
+    private static let sortedSafariTypes = Set(ResourceType.allCases.flatMap(safariTypes)).sorted()
+
     private func applyResourceTypes(_ rule: NetworkRule, to trigger: inout ContentBlockerRule.Trigger) -> Bool {
         var types = rule.resourceTypes
         if types.isEmpty && !rule.excludedResourceTypes.isEmpty {
             types = Set(ResourceType.allCases).subtracting([.popup, .document]).subtracting(rule.excludedResourceTypes)
         }
         if types.isEmpty { return true }
-        var safari = Set<String>()
-        for type in types { safari.formUnion(Self.safariTypes(for: type)) }
-        if safari.isEmpty { return false }
-        trigger.resourceType = safari.sorted()
+        // Safari's names in sorted order, without building and sorting a set per rule.
+        var mask = 0
+        for type in types {
+            for name in Self.safariTypes(for: type) { mask |= 1 << Self.sortedSafariTypes.firstIndex(of: name)! }
+        }
+        if mask == 0 { return false }
+        trigger.resourceType = Self.sortedSafariTypes.indices.filter { mask & (1 << $0) != 0 }.map { Self.sortedSafariTypes[$0] }
         if types == [.subdocument] { trigger.loadContext = ["child-frame"] }
         if types == [.document] { trigger.loadContext = ["top-frame"] }
         return true
