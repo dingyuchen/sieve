@@ -189,19 +189,18 @@ public struct FilterUpdater: FilterCompiling {
             dnsTexts.append(settings.userRules)
         }
 
-        // The DNS list doesn't depend on the conversion, so it's built alongside it.
+        // The DNS list doesn't depend on the conversion, so it's built alongside it. The work
+        // runs on GCD threads, outside this task, so cancellation is checked once both finish.
         let (converted, dns) = concurrently({ [sources] in
-            Result {
-                let output = try FilterPipeline().run(sources: sources)
-                return (output: output, advanced: try output.advanced.encoded())
-            }
+            Result { try FilterPipeline().run(sources: sources) }
         }, { [dnsTexts] in
             var builder = DNSBlocklistBuilder()
             for text in dnsTexts { builder.add(listText: text) }
             return (data: builder.build(), domainCount: builder.blockedCount)
         })
-        let (output, advanced) = try converted.get()
+        let output = try converted.get()
         try Task.checkCancellation()
+        let advanced = try output.advanced.encoded()
         return BuildOutput(shards: output.shards.mapValues(\.json), advanced: advanced, dns: dns.data,
                            ruleCounts: output.shards.mapValues(\.ruleCount), advancedRuleCount: output.advanced.rules.count,
                            dnsDomainCount: dns.domainCount, truncatedCount: output.shards.values.reduce(0) { $0 + $1.truncated },

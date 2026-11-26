@@ -67,7 +67,8 @@ public struct PipelineOutput: Sendable {
 /// This mirrors AdGuard's approach of converting locally, so no server is needed.
 public struct FilterPipeline: Sendable {
     /// Bump whenever the same input produces different shards, advanced.json, or dns.bin.
-    public static let compilerVersion = 1
+    /// 2: advanced.json has sorted keys.
+    public static let compilerVersion = 2
 
     public var converter: SafariConverter
     /// Lists are parsed in pieces of about this many bytes, in parallel.
@@ -78,6 +79,13 @@ public struct FilterPipeline: Sendable {
     }
 
     public func run(sources: [FilterSource]) throws -> PipelineOutput {
+        // The byte-level parsing reads UTF-8 in place; a bridged NSString would be re-copied
+        // for each search, so copy it once here (free for native strings).
+        let sources = sources.map { source in
+            var source = source
+            source.text.makeContiguousUTF8()
+            return source
+        }
         // Merged in a function of its own, so the parsed pieces are freed before conversion.
         let (stats, networkByShard, cosmeticByShard, exceptions, advanced) = Self.parseAll(sources, chunkSize: chunkSize)
 

@@ -107,6 +107,18 @@ final class FilterPipelineTests: XCTestCase {
         XCTAssertEqual(blocked, expectedOrder)
     }
 
+    /// Text bridged from NSString (not stored as UTF-8) converts like a native string.
+    func testBridgedTextGivesTheSameOutput() throws {
+        let text = (0..<2000).map { "||ad\($0).example^\nexemple-\($0).fr##.publicité\n||ad\($0).example^$badfilter" }
+            .joined(separator: "\n")
+        let bridged = NSString(string: text) as String
+        let native = try FilterPipeline().run(sources: [FilterSource(id: "n", text: text, shard: .general)])
+        let fromNSString = try FilterPipeline().run(sources: [FilterSource(id: "b", text: bridged, shard: .general)])
+        XCTAssertEqual(fromNSString.stats, native.stats)
+        XCTAssertEqual(fromNSString.shards[.general]?.json, native.shards[.general]?.json)
+        XCTAssertEqual(native.stats.badfiltered, 2000)
+    }
+
     func testReportsTruncationPerShard() throws {
         let output = try FilterPipeline(converter: SafariConverter(maxRules: 1)).run(sources: [
             FilterSource(id: "g", text: "||one.com^\n||two.com^\n||three.com^", shard: .general),
