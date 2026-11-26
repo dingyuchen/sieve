@@ -172,7 +172,7 @@ public struct FilterUpdater: FilterCompiling {
     public func build(settings: SieveSettings) throws -> BuildOutput {
         try Task.checkCancellation()
         var sources: [FilterSource] = []
-        var dns = DNSBlocklistBuilder()
+        var dnsTexts: [String] = []
         for list in settings.lists.filter(\.enabled).sorted(by: { $0.id < $1.id }) {
             try Task.checkCancellation()
             guard let data = try? Data(contentsOf: paths.listText(id: list.id)) else { continue }
@@ -181,18 +181,30 @@ public struct FilterUpdater: FilterCompiling {
             case .contentBlocker(let shard):
                 sources.append(FilterSource(id: list.id, text: text, shard: shard))
             case .dns:
-                dns.add(listText: text)
+                dnsTexts.append(text)
             }
         }
         if !settings.userRules.isEmpty {
             sources.append(FilterSource(id: "user-rules", text: settings.userRules, shard: .custom, trusted: true))
-            dns.add(listText: settings.userRules)
+            dnsTexts.append(settings.userRules)
         }
 
-        let output = try FilterPipeline().run(sources: sources)
-        try Task.checkCancellation()
-        let advanced = try output.advanced.encoded()
-        let dnsData = dns.build()
+        // The DNS list doesn't depend on the conversion, so it's built alongside it.
+        var converted: Result<(PipelineOutput, Data), Error>!
+        var dns = DNSBlocklistBuilder()
+        var dnsData = Data()
+        DispatchQueue.concurrentPerform(iterations: 2) { task in
+            if task == 0 {
+                converted = Result {
+                    let output = try FilterPipeline().run(sources: sources)
+                    return (output, try output.advanced.encoded())
+                }
+            } else {
+                for text in dnsTexts { dns.add(listText: text) }
+                dnsData = dns.build()
+            }
+        }
+        let (output, advanced) = try converted.get()
         try Task.checkCancellation()
         return BuildOutput(shards: output.shards.mapValues(\.json), advanced: advanced, dns: dnsData,
                            ruleCounts: output.shards.mapValues(\.ruleCount), advancedRuleCount: output.advanced.rules.count,
