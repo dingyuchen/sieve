@@ -91,7 +91,9 @@ public actor SyncEngine {
             let force = forceDownloadRequested
             forceDownloadRequested = false
             let lists = enabled.filter { list in
-                force || DownloadRecord.isDue(records[list.id], hasText: updater.hasCachedText(for: list),
+                let record = records[list.id]?.matching(list)
+                let hasText = record?.sha256 != nil && updater.hasCachedText(for: list)
+                return force || DownloadRecord.isDue(record, hasText: hasText,
                                               refreshInterval: refreshInterval, retryInterval: retryInterval,
                                               missingTextRetryInterval: missingTextRetryInterval)
             }
@@ -102,7 +104,7 @@ public actor SyncEngine {
 
             guard !Task.isCancelled else { return }
             let fingerprint = BuildInputs.fingerprint(settings: settings, downloads: downloads.load())
-            if fingerprint != BuildRecord.load(paths: paths)?.fingerprint {
+            if BuildRecord.load(paths: paths)?.matches(fingerprint: fingerprint, dnsBlocklist: paths.dnsBlocklist) != true {
                 onProgress(Progress(phase: .building, completed: 0, total: 0))
                 do {
                     let build = Task.detached { [compiler] in try compiler.build(settings: settings) }

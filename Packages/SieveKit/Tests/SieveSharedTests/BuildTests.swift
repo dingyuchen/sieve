@@ -1,5 +1,5 @@
 import FilterKit
-import SieveShared
+@testable import SieveShared
 import XCTest
 
 final class BuildTests: XCTestCase {
@@ -17,7 +17,8 @@ final class BuildTests: XCTestCase {
 
     func testFingerprintIncludesOnlyBuildInputs() {
         let settings = SieveSettings(lists: [list("a"), list("b", enabled: false), list("c")])
-        let downloads = ["a": DownloadRecord(sha256: "a1"), "b": DownloadRecord(sha256: "b1")]
+        let downloads = ["a": DownloadRecord(sha256: "a1", sourceURL: settings.lists[0].url),
+                         "b": DownloadRecord(sha256: "b1", sourceURL: settings.lists[1].url)]
         func fingerprint(_ settings: SieveSettings, _ downloads: [String: DownloadRecord]) -> String {
             BuildInputs.fingerprint(settings: settings, downloads: downloads)
         }
@@ -155,21 +156,26 @@ final class BuildTests: XCTestCase {
     func testListDomainCountsIncludeDuplicatesBeforeDeduplication() async throws {
         let paths = try paths()
         try paths.createDirectories()
-        try Data("""
+        let first = Data("""
             0.0.0.0 one.example two.example
             ||one.example^
             @@||two.example^
             one.example##.ad
-            """.utf8).write(to: paths.listText(id: "first"))
-        try Data("""
+            """.utf8)
+        let second = Data("""
             ||one.example^$important
             !#if ext_ubol
             ||skipped.example^
             !#endif
-            """.utf8).write(to: paths.listText(id: "second"))
-        try Data("||disabled.example^".utf8).write(to: paths.listText(id: "disabled"))
+            """.utf8)
+        let disabled = Data("||disabled.example^".utf8)
         let settings = SieveSettings(lists: [list("first"), list("second"), list("disabled", enabled: false)],
                                      userRules: "||one.example^\n||three.example^\n@@||allowed.example^")
+        let store = DownloadsStore(paths: paths)
+        for (list, data) in zip(settings.lists, [first, second, disabled]) {
+            try data.write(to: paths.listText(id: list.id))
+            try store.update { $0[list.id] = DownloadRecord(sha256: Digest.sha256(data), sourceURL: list.url) }
+        }
         let updater = FilterUpdater(paths: paths)
         let result = try await updater.compile(settings: settings)
         let record = try XCTUnwrap(BuildRecord.load(paths: paths))
@@ -194,6 +200,9 @@ final class BuildTests: XCTestCase {
         XCTAssertEqual(record.date, Date(timeIntervalSinceReferenceDate: 123))
         XCTAssertEqual(record.dnsDomainCount, 42)
         XCTAssertEqual(record.listDomainCounts, [:])
+        XCTAssertNil(record.dnsSHA256)
+        try DNSBlocklistBuilder().build().write(to: paths.dnsBlocklist)
+        XCTAssertFalse(record.matches(fingerprint: fingerprint, dnsBlocklist: paths.dnsBlocklist))
         XCTAssertNotEqual(record.fingerprint, BuildInputs.fingerprint(settings: settings, downloads: [:]))
     }
 

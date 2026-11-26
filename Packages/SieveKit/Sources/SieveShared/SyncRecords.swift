@@ -8,6 +8,8 @@ public enum Digest {
 }
 
 public struct DownloadRecord: Codable, Equatable, Sendable {
+    /// The source URL for this check. Older records have an unknown source.
+    public var sourceURL: URL?
     public var sha256: String?
     public var etag: String?
     public var lastModified: String?
@@ -18,13 +20,18 @@ public struct DownloadRecord: Codable, Equatable, Sendable {
     public var lastError: String?
 
     public init(sha256: String? = nil, etag: String? = nil, lastModified: String? = nil,
-                date: Date? = nil, lastAttempt: Date? = nil, lastError: String? = nil) {
+                date: Date? = nil, lastAttempt: Date? = nil, lastError: String? = nil, sourceURL: URL? = nil) {
+        self.sourceURL = sourceURL
         self.sha256 = sha256
         self.etag = etag
         self.lastModified = lastModified
         self.date = date
         self.lastAttempt = lastAttempt
         self.lastError = lastError
+    }
+
+    func matching(_ list: FilterListConfig) -> DownloadRecord? {
+        sourceURL == list.url ? self : nil
     }
 
     /// Whether a list should be checked again: never checked, last failed before `retryInterval`
@@ -67,16 +74,19 @@ public struct BuildRecord: Codable, Equatable, Sendable {
     public var date: Date
     public var dnsDomainCount: Int
     public var listDomainCounts: [String: Int]
+    public var dnsSHA256: String?
 
-    public init(fingerprint: String, date: Date, dnsDomainCount: Int, listDomainCounts: [String: Int] = [:]) {
+    public init(fingerprint: String, date: Date, dnsDomainCount: Int, listDomainCounts: [String: Int] = [:],
+                dnsSHA256: String? = nil) {
         self.fingerprint = fingerprint
         self.date = date
         self.dnsDomainCount = dnsDomainCount
         self.listDomainCounts = listDomainCounts
+        self.dnsSHA256 = dnsSHA256
     }
 
     private enum CodingKeys: String, CodingKey {
-        case fingerprint, date, dnsDomainCount, listDomainCounts
+        case fingerprint, date, dnsDomainCount, listDomainCounts, dnsSHA256
     }
 
     public init(from decoder: Decoder) throws {
@@ -85,15 +95,22 @@ public struct BuildRecord: Codable, Equatable, Sendable {
         date = try values.decode(Date.self, forKey: .date)
         dnsDomainCount = try values.decode(Int.self, forKey: .dnsDomainCount)
         listDomainCounts = try values.decodeIfPresent([String: Int].self, forKey: .listDomainCounts) ?? [:]
+        dnsSHA256 = try values.decodeIfPresent(String.self, forKey: .dnsSHA256)
     }
 
     public static func load(paths: SharedPaths = .current) -> BuildRecord? {
         try? JSONFile.read(Self.self, from: paths.build)
     }
+
+    func matches(fingerprint: String, dnsBlocklist: URL) -> Bool {
+        guard self.fingerprint == fingerprint, let dnsSHA256,
+              let data = try? Data(contentsOf: dnsBlocklist, options: .alwaysMapped) else { return false }
+        return Digest.sha256(data) == dnsSHA256
+    }
 }
 
 public enum BuildInputs {
-    private static let compilerVersion = 3
+    private static let compilerVersion = 4
 
     public static func fingerprint(settings: SieveSettings, downloads: [String: DownloadRecord]) -> String {
         var data = Data()
@@ -107,7 +124,8 @@ public enum BuildInputs {
         append(String(compilerVersion))
         for list in settings.lists.filter(\.enabled).sorted(by: { $0.id < $1.id }) {
             append(list.id)
-            append(downloads[list.id]?.sha256 ?? "none")
+            append(list.url.absoluteString)
+            append(downloads[list.id]?.matching(list)?.sha256 ?? "none")
         }
         append(settings.userRules)
         return Digest.sha256(data)

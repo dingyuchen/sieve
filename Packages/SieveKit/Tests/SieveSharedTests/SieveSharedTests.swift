@@ -91,7 +91,11 @@ final class SettingsTests: XCTestCase {
         try paths.createDirectories()
         var settings = SieveSettings()
         for list in settings.lists where list.enabled {
-            try Data("0.0.0.0 dns-blocked.com".utf8).write(to: paths.listText(id: list.id))
+            let data = Data("0.0.0.0 dns-blocked.com".utf8)
+            try data.write(to: paths.listText(id: list.id))
+            try DownloadsStore(paths: paths).update {
+                $0[list.id] = DownloadRecord(sha256: Digest.sha256(data), sourceURL: list.url)
+            }
         }
         settings.userRules = "||user-blocked.com^\n@@||allowed.dns-blocked.com^"
         settings.allowlist = ["dns-blocked.com"]

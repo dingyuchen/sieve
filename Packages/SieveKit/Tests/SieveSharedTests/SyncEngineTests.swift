@@ -72,6 +72,91 @@ final class SyncEngineTests: XCTestCase {
         XCTAssertTrue(try DNSBlocklist(contentsOf: paths.dnsBlocklist).isBlocked("new.example"))
     }
 
+    func testRestoresDNSWhenSettingsRevertAfterInterruptedPublish() async throws {
+        let paths = try fixture()
+        let settings = SettingsStore(paths: paths)
+        let updater = FilterUpdater(paths: paths)
+        let compiler = TrackingCompiler(paths)
+        let engine = SyncEngine(paths: paths, downloader: ScriptedDownloader(), compiler: compiler)
+        try settings.update { $0.userRules = "||original.example^" }
+        await engine.run()
+        let originalRecord = try XCTUnwrap(BuildRecord.load(paths: paths))
+        let originalDNS = try Data(contentsOf: paths.dnsBlocklist)
+        XCTAssertEqual(originalRecord.dnsSHA256, Digest.sha256(originalDNS))
+
+        try settings.update { $0.userRules = "||interrupted.example^" }
+        let interrupted = try updater.build(settings: settings.load())
+        // Simulate an interruption after dns.bin is replaced and before build.json is written.
+        try interrupted.dns.write(to: paths.dnsBlocklist, options: .atomic)
+        XCTAssertEqual(BuildRecord.load(paths: paths), originalRecord)
+        try settings.update { $0.userRules = "||original.example^" }
+        await engine.run()
+
+        XCTAssertEqual(compiler.buildCount, 2)
+        XCTAssertEqual(try Data(contentsOf: paths.dnsBlocklist), originalDNS)
+        XCTAssertEqual(BuildRecord.load(paths: paths)?.dnsSHA256, originalRecord.dnsSHA256)
+    }
+
+    func testUnknownAndChangedSourceURLsInvalidateCachedTextAndValidators() async throws {
+        let paths = try fixture()
+        let settings = SettingsStore(paths: paths)
+        let legacy = try XCTUnwrap(FilterCatalog.entry(id: "easylist"))
+        var custom = FilterListConfig(id: "custom", name: "Custom", url: URL(string: "https://example.com/new")!,
+                                      enabled: true, isCustom: true)
+        try settings.update {
+            $0.lists = $0.lists.map { list in
+                var list = list
+                list.enabled = list.id == legacy.id
+                return list
+            }
+            $0.lists.append(custom)
+        }
+        let old = Data("||stale.example^".utf8)
+        for list in [legacy, custom] { try old.write(to: paths.listText(id: list.id)) }
+        let store = DownloadsStore(paths: paths)
+        try store.update {
+            $0[legacy.id] = DownloadRecord(sha256: Digest.sha256(old), etag: "legacy", date: .now)
+            $0[custom.id] = DownloadRecord(sha256: Digest.sha256(old), etag: "old-url", date: .now,
+                                           sourceURL: URL(string: "https://example.com/old")!)
+        }
+        XCTAssertNil(store.load()[legacy.id]?.sourceURL)
+
+        let fresh = Data("||fresh.example^".utf8)
+        let downloader = ScriptedDownloader([
+            legacy.id: [.failed("offline"), .downloaded(fresh, etag: "new-catalog", lastModified: nil), .notModified],
+            custom.id: [.notModified, .downloaded(fresh, etag: "new-custom", lastModified: nil), .notModified, .failed("offline")],
+        ])
+        let engine = SyncEngine(paths: paths, downloader: downloader, compiler: FilterUpdater(paths: paths))
+        await engine.run()
+        var calls = await downloader.calls
+        XCTAssertEqual(Set(calls.map(\.id)), [legacy.id, custom.id])
+        XCTAssertTrue(calls.allSatisfy { $0.previous == nil })
+        XCTAssertFalse(try DNSBlocklist(contentsOf: paths.dnsBlocklist).isBlocked("stale.example"))
+
+        await engine.run(forceDownload: true)
+        let dns = try DNSBlocklist(contentsOf: paths.dnsBlocklist)
+        XCTAssertTrue(dns.isBlocked("fresh.example"))
+        XCTAssertFalse(dns.isBlocked("stale.example"))
+        XCTAssertEqual(store.load()[legacy.id]?.sourceURL, legacy.url)
+        XCTAssertEqual(store.load()[custom.id]?.sourceURL, custom.url)
+
+        await engine.run(forceDownload: true)
+        calls = await downloader.calls
+        XCTAssertEqual(calls.filter { $0.id == legacy.id }.map { $0.previous?.etag }, [nil, nil, "new-catalog"])
+        XCTAssertEqual(calls.filter { $0.id == custom.id }.map { $0.previous?.etag }, [nil, nil, "new-custom"])
+
+        // An edit immediately invalidates a successful cache even during the refresh interval.
+        custom.url = URL(string: "https://example.com/edited")!
+        try settings.update { value in
+            let index = try XCTUnwrap(value.lists.firstIndex { $0.id == custom.id })
+            value.lists[index] = custom
+        }
+        await engine.run()
+        calls = await downloader.calls
+        XCTAssertEqual(calls.filter { $0.id == custom.id }.map { $0.previous?.etag }, [nil, nil, "new-custom", nil])
+        XCTAssertNil(BuildRecord.load(paths: paths)?.listDomainCounts[custom.id])
+    }
+
     func testUnchangedDownloadsSkipBuild() async throws {
         let paths = try fixture()
         let list = FilterListConfig(id: "test", name: "Test", url: URL(string: "https://example.com/list")!,
