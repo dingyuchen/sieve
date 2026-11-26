@@ -135,11 +135,15 @@ public struct FilterPipeline: Sendable {
             stats.add(chunk.stats)
             networkByShard[piece.source.shard, default: []].append(contentsOf: chunk.network)
             cosmeticByShard[piece.source.shard, default: []].append(contentsOf: chunk.cosmetic)
-            for rule in chunk.networkExceptions { exceptions.add(rule) }
+            for rule in chunk.networkExceptions {
+                exceptions.add(rule)
+                // `$elemhide` / `$jsinject` / `$document` on a site also turn off advanced rules there.
+                let hosts = rule.plainHostPattern.map { [$0] } ?? (rule.pattern.isEmpty ? rule.domains.include : [])
+                if rule.exceptionScope.contains(.cosmetic) { cosmeticDisabledHosts.formUnion(hosts) }
+                if rule.exceptionScope.contains(.scripts) { scriptsDisabledHosts.formUnion(hosts) }
+            }
             for rule in chunk.cosmeticExceptions { exceptions.add(rule) }
             for rule in chunk.advanced where advancedSeen.insert(rule).inserted { advanced.append(rule) }
-            cosmeticDisabledHosts.formUnion(chunk.cosmeticDisabledHosts)
-            scriptsDisabledHosts.formUnion(chunk.scriptsDisabledHosts)
         }
 
         let advancedSet = AdvancedRuleSet(
@@ -158,8 +162,6 @@ public struct FilterPipeline: Sendable {
         var networkExceptions: [NetworkRule] = []
         var cosmeticExceptions: [CosmeticRule] = []
         var advanced: [AdvancedRule] = []
-        var cosmeticDisabledHosts: [String] = []
-        var scriptsDisabledHosts: [String] = []
     }
 
     private static func parse(_ text: Substring, trusted: Bool, badfilters: Set<String>) -> ParsedChunk {
@@ -177,9 +179,6 @@ public struct FilterPipeline: Sendable {
                 chunk.stats.networkRules += 1
                 if rule.isException {
                     chunk.networkExceptions.append(rule)
-                    let hosts = rule.plainHostPattern.map { [$0] } ?? (rule.pattern.isEmpty ? rule.domains.include : [])
-                    if rule.exceptionScope.contains(.cosmetic) { chunk.cosmeticDisabledHosts += hosts }
-                    if rule.exceptionScope.contains(.scripts) { chunk.scriptsDisabledHosts += hosts }
                 } else {
                     chunk.network.append(rule)
                 }
