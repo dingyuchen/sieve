@@ -71,7 +71,7 @@ public struct RuleParser: Sendable {
         let domainText = domainPart.utf8Contains(byte: UInt8(ascii: "*"))
             ? domainPart.split(separator: ",").filter { $0 != "*" }.joined(separator: ",")
             : String(domainPart)
-        guard let domains = domainText.isEmpty ? DomainConstraint() : Domain.parseList(domainText, separator: ",") else {
+        guard let domains = Domain.parseList(domainText, separator: ",") else {
             return .unsupported(reason: "cosmetic domain list")
         }
 
