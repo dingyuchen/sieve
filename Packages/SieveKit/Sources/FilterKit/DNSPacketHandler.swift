@@ -7,7 +7,7 @@ public protocol DNSTransport {
 
 /// Parses, filters and replies to DNS packets on the supplied serial queue.
 public final class DNSPacketHandler {
-    public enum Outcome: Equatable { case ignored, blocked, forwarded }
+    public enum Outcome: Equatable { case ignored, blocked, forwarded, cached }
 
     public var blocklist: DNSBlocklist
     public var allowlist: Set<String> {
@@ -39,14 +39,41 @@ public final class DNSPacketHandler {
     private let queueKey = DispatchSpecificKey<Bool>()
     private let upstreamFailed: (String, Error?) -> Void
 
+    private struct Waiter {
+        let original: Data
+        let packet: UDPWirePacket
+        let question: DNSWireQuestion
+        let reply: (Data, UDPPacket.Family) -> Void
+    }
+
+    private final class Flight {
+        let name: Data
+        let options: UInt64
+        var waiters: [Waiter]
+
+        init(name: Data, options: UInt64, waiters: [Waiter]) {
+            self.name = name
+            self.options = options
+            self.waiters = waiters
+        }
+    }
+
+    private let now: () -> ContinuousClock.Instant
+    private var cache: DNSResponseCache
+    private var flights: [Int: Flight] = [:]
+
     public init(queue: DispatchQueue, blocklist: DNSBlocklist = .empty, allowlist: Set<String> = [],
-                transport: DNSTransport, upstreamFailed: @escaping (String, Error?) -> Void = { _, _ in }) {
+                now: @escaping () -> ContinuousClock.Instant = { ContinuousClock.now },
+                cacheCapacity: Int = 4096, cacheByteLimit: Int = 2 * 1024 * 1024, transport: DNSTransport,
+                upstreamFailed: @escaping (String, Error?) -> Void = { _, _ in }) {
         self.queue = queue
         self.blocklist = blocklist
         self.allowlist = allowlist
         self.allowlistIndex = AllowlistIndex(allowlist)
         self.transport = transport
         self.upstreamFailed = upstreamFailed
+        self.now = now
+        self.cache = DNSResponseCache(capacity: cacheCapacity, byteLimit: cacheByteLimit)
         queue.setSpecific(key: queueKey, value: true)
     }
 
@@ -54,11 +81,18 @@ public final class DNSPacketHandler {
         queue.setSpecific(key: queueKey, value: nil)
     }
 
+    /// Call on the handler's queue after changing the upstream.
+    public func clearCache() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        cache = DNSResponseCache(capacity: cache.capacity, byteLimit: cache.byteLimit)
+        flights.removeAll()
+    }
+
     /// Call on the handler's queue. Replies are serialized on that same queue.
     @discardableResult
     public func handle(_ data: Data, reply: @escaping (Data, UDPPacket.Family) -> Void) -> Outcome {
         dispatchPrecondition(condition: .onQueue(queue))
-        return data.withUnsafeBytes { bytes in
+        return data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> Outcome in
             guard let packet = UDPWirePacket(bytes), bytes.uint16BE(at: packet.udpStart + 2) == 53 else {
                 return .ignored
             }
@@ -82,10 +116,8 @@ public final class DNSPacketHandler {
                     }
                 }
 
-                let payload = Data(bytes: bytes.baseAddress!.advanced(by: packet.payloadRange.lowerBound),
-                                   count: packet.payloadRange.count)
-                forward(payload, original: data, packet: packet, question: question, reply: reply)
-                return .forwarded
+                let waiter = Waiter(original: data, packet: packet, question: question, reply: reply)
+                return resolveQuestion(bytes, waiter: waiter, scratch: scratch)
             }
         }
     }
@@ -117,38 +149,142 @@ public final class DNSPacketHandler {
         return blocklist.isBlocked(name)
     }
 
-    private func forward(_ payload: Data, original: Data, packet: UDPWirePacket, question: DNSWireQuestion,
-                         reply: @escaping (Data, UDPPacket.Family) -> Void) {
-        transport.send(payload) { [weak self] response, error in
-            guard let self else { return }
-            if DispatchQueue.getSpecific(key: self.queueKey) == true {
-                self.finishForward(response, error: error, original: original, packet: packet,
-                                   question: question, reply: reply)
-            } else {
-                self.queue.async {
-                    self.finishForward(response, error: error, original: original, packet: packet,
-                                       question: question, reply: reply)
+    private func resolveQuestion(_ bytes: UnsafeRawBufferPointer, waiter: Waiter,
+                                 scratch: UnsafeMutableBufferPointer<UInt8>) -> Outcome {
+        let question = waiter.question
+        let packet = waiter.packet
+        let reader = DNSRecordReader(bytes: bytes, start: question.start, end: packet.payloadRange.upperBound)
+        guard let options = reader.queryOptions(question: question) else {
+            forwardDirect(bytes, waiter: waiter)
+            return .forwarded
+        }
+        let attributes = UInt64(options) << 32 | UInt64(question.type) << 16
+            | UInt64(bytes.uint16BE(at: question.end - 2))
+        if let length = question.nameLength {
+            return resolve(bytes, waiter: waiter, name: UnsafeRawBufferPointer(start: scratch.baseAddress, count: length),
+                           attributes: attributes)
+        }
+        // Ordinary names use dotted labels in scratch. Encode unusual labels in
+        // their wire form so a literal dot cannot alias a label separator.
+        let wireName = bytes[(question.start + 12)..<(question.end - 4)]
+        guard wireName.count <= 255 else {
+            forwardDirect(bytes, waiter: waiter)
+            return .forwarded
+        }
+        for (index, byte) in wireName.enumerated() {
+            scratch[index] = (65...90).contains(byte) ? byte + 32 : byte
+        }
+        return resolve(bytes, waiter: waiter,
+                       name: UnsafeRawBufferPointer(start: scratch.baseAddress, count: wireName.count),
+                       attributes: attributes | (1 << 63))
+    }
+
+    private func forwardDirect(_ bytes: UnsafeRawBufferPointer, waiter: Waiter) {
+        send(Data(bytes[waiter.packet.payloadRange])) { handler, response, error in
+            handler.finishForward(response, error: error, waiter: waiter)
+        }
+    }
+
+    private func nameMatches(_ stored: Data, _ name: UnsafeRawBufferPointer) -> Bool {
+        stored.count == name.count && stored.withUnsafeBytes {
+            memcmp($0.baseAddress!, name.baseAddress!, name.count) == 0
+        }
+    }
+
+    private func resolve(_ bytes: UnsafeRawBufferPointer, waiter: Waiter, name: UnsafeRawBufferPointer,
+                         attributes: UInt64) -> Outcome {
+        var hasher = Hasher()
+        hasher.combine(attributes)
+        hasher.combine(bytes: name)
+        let hash = hasher.finalize()
+        let entry = cache.entries[hash]
+        // The hash indexes the table. Always verify the complete key before sharing.
+        if let entry, entry.options == attributes,
+           nameMatches(entry.name, name) {
+            let time = now()
+            if time < entry.staleUntil {
+                let ttl = time < entry.expiry ? UInt32(time.duration(to: entry.expiry).components.seconds) : 10
+                finishForward(entry.response.data, error: nil, waiter: waiter, rewriteID: true, cached: entry.response, ttl: ttl)
+                if time >= entry.expiry, flights[hash] == nil, cache.entries[hash] === entry {
+                    startFlight(bytes, waiter: waiter, hash: hash, name: entry.name, attributes: attributes, refresh: true)
                 }
+                return .cached
+            }
+            cache.remove(entry)
+        }
+        let flight = flights[hash]
+        if let flight, flight.options == attributes,
+           nameMatches(flight.name, name) {
+            flight.waiters.append(waiter)
+        } else if flight != nil || cache.entries[hash] != nil {
+            forwardDirect(bytes, waiter: waiter)
+        } else {
+            startFlight(bytes, waiter: waiter, hash: hash, name: Data(name), attributes: attributes, refresh: false)
+        }
+        return .forwarded
+    }
+
+    private func startFlight(_ bytes: UnsafeRawBufferPointer, waiter: Waiter, hash: Int, name: Data,
+                             attributes: UInt64, refresh: Bool) {
+        let flight = Flight(name: name, options: attributes, waiters: refresh ? [] : [waiter])
+        flights[hash] = flight
+        send(Data(bytes[waiter.packet.payloadRange])) { handler, response, error in
+            if handler.flights[hash] === flight {
+                handler.flights.removeValue(forKey: hash)
+                if let response, let cached = DNSCachedResponse(response) {
+                    let expiry = handler.now().advanced(by: .seconds(cached.lifetime))
+                    handler.cache.insert(.init(hash: hash, name: flight.name, options: flight.options,
+                                            response: cached, expiry: expiry))
+                }
+            }
+            for waiter in flight.waiters {
+                handler.finishForward(response, error: error, waiter: waiter, rewriteID: true)
             }
         }
     }
 
-    private func finishForward(_ response: Data?, error: Error?, original: Data, packet: UDPWirePacket,
-                               question: DNSWireQuestion, reply: (Data, UDPPacket.Family) -> Void) {
-        let result = original.withUnsafeBytes { bytes in
-            if let response, response.count >= 12 {
+    private func send(_ payload: Data, finish: @escaping (DNSPacketHandler, Data?, Error?) -> Void) {
+        transport.send(payload) { [weak self] response, error in
+            guard let self else { return }
+            if DispatchQueue.getSpecific(key: self.queueKey) == true {
+                finish(self, response, error)
+            } else {
+                self.queue.async { finish(self, response, error) }
+            }
+        }
+    }
+
+    private func finishForward(_ response: Data?, error: Error?, waiter: Waiter,
+                               rewriteID: Bool = false, cached: DNSCachedResponse? = nil, ttl: UInt32 = 0) {
+        let packet = waiter.packet
+        let question = waiter.question
+        let result = waiter.original.withUnsafeBytes { bytes in
+            let maxPayload = Int(UInt16.max) - (packet.family == .ipv4 ? 28 : 8)
+            if let response, (12...maxPayload).contains(response.count) {
                 return response.withUnsafeBytes { payload in
                     packet.reply(to: bytes, payloadCount: payload.count) { out in
                         out.copyMemory(from: payload)
+                        if rewriteID {
+                            out.putBE(bytes.uint16BE(at: question.start), at: 0)
+                            // A shared answer echoes this query's spelling of the name (0x20 case).
+                            let nameCount = question.end - 4 - (question.start + 12)
+                            if out.count >= 12 + nameCount, (0..<nameCount).allSatisfy({
+                                let asked = bytes[question.start + 12 + $0], echoed = out[12 + $0]
+                                return asked | 0x20 == echoed | 0x20
+                            }) {
+                                out.copy(from: bytes, at: question.start + 12, to: 12, count: nameCount)
+                            }
+                        }
+                        cached?.rewriteTTLs(in: out, to: ttl)
                     }
                 }
             }
-            // Only failure logging needs the original parser's String representation.
-            let query = DNSQuery(Array(bytes[packet.payloadRange]))!
-            upstreamFailed(query.name, error)
+            if let query = DNSQuery(Array(bytes[packet.payloadRange])) {
+                upstreamFailed(query.name, error)
+            }
             return question.reply(to: bytes, packet: packet, blocked: false)
         }
-        reply(result, packet.family)
+        waiter.reply(result, packet.family)
     }
 }
 

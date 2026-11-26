@@ -22,9 +22,14 @@ private struct DNSReport: Encodable {
     let blockedQueries: Int
     let localNSPerQuery: [String: [Double]]
     let simulatedRTTMS: Double
+    let simulatedTTLS: UInt32
     let simulated: DNSReplayReport
+    let simulatedCold: DNSReplayReport
+    let simulatedExpired: DNSReplayReport
+    let simulatedBurst: DNSReplayReport
     let realUpstream: URL?
     let real: DNSReplayReport?
+    let realSecondPass: DNSReplayReport?
 }
 
 func benchmarkDNS(_ args: Arguments) throws {
@@ -32,6 +37,9 @@ func benchmarkDNS(_ args: Arguments) throws {
     let queryCount = try args.int("queries", default: 200_000)
     let iterations = try args.int("iterations", default: 5)
     let warmup = try args.int("warmup", default: 1)
+    guard let ttl = UInt32(exactly: try args.int("ttl-s", default: 60)) else {
+        throw BenchError("--ttl-s needs a nonnegative 32-bit integer")
+    }
     let realCount = try args.int("real-queries", default: 300)
     guard queryCount > 0, iterations > 0 else { throw BenchError("--queries and --iterations must be positive") }
     guard let rtt = Double(args.one("rtt-ms") ?? "25"), rtt.isFinite, rtt >= 0 else {
@@ -62,7 +70,7 @@ func benchmarkDNS(_ args: Arguments) throws {
     let blocked = trace.filter(\.blocked).map(\.packet)
     let forwarded = trace.filter { !$0.blocked }.map(\.packet)
     let queue = DispatchQueue(label: "sievebench.dns")
-    let handler = DNSPacketHandler(queue: queue, blocklist: blocklist, allowlist: allowlist, transport: CannedDNS())
+    let handler = DNSPacketHandler(queue: queue, blocklist: blocklist, allowlist: allowlist, transport: CannedDNS(ttl: ttl))
     let groups = [("mixed", packets), ("blocked", blocked), ("forwarded", forwarded)]
     var local: [String: [Double]] = [:]
 
@@ -81,38 +89,85 @@ func benchmarkDNS(_ args: Arguments) throws {
         log(String(format: "  local %@: %.1f ± %.1f ns/query", label, mean(samples), standardDeviation(samples)))
     }
 
-    let simulated = replay(packets, count: min(5_000, packets.count), queue: queue, blocklist: blocklist,
-                           allowlist: allowlist, transport: CannedDNS(queue: queue, delayMS: rtt))
-    simulated.logSummary(String(format: "simulated (%.3f ms RTT)", rtt))
-    let real = upstream.map { url in
-        let transport = DoHTransport(upstream: url)
-        defer { transport.invalidateAndCancel() }
-        let report = replay(packets, count: realCount, queue: queue, blocklist: blocklist,
-                            allowlist: allowlist, transport: transport)
-        report.logSummary("real")
+    func simulate(_ packets: [Data], label: String, stageTTL: UInt32? = nil, batchSize: Int = 8,
+                  intervalMS: Int = 2) -> DNSReplayReport {
+        let session = DNSReplay(queue: queue, blocklist: blocklist, allowlist: allowlist,
+                                transport: CannedDNS(queue: queue, delayMS: rtt, ttl: stageTTL ?? ttl))
+        let report = session.run(packets, count: packets.count, batchSize: batchSize, intervalMS: intervalMS)
+        report.logSummary(String(format: "%@ (%.3f ms RTT)", label, rtt))
         return report
     }
 
+    let simulated = simulate(Array(packets.prefix(5_000)), label: "simulated")
+    func synthetic(_ count: Int, nameCount: Int, consecutive: Bool = false) -> [Data] {
+        (0..<count).map { index in
+            let name = consecutive ? index / 3 : index % nameCount
+            return queryPacket(index: index, name: "replay-\(name).sieve-benchmark.invalid", type: 1, ipv6: false)
+        }
+    }
+    let simulatedCold = simulate(synthetic(2_000, nameCount: 2_000), label: "simulated-cold")
+    // Fifty batches per lap. Space laps by about 1.3 s so each re-ask follows TTL expiry.
+    let simulatedExpired = simulate(synthetic(2_000, nameCount: 400), label: "simulated-expired",
+                                    stageTTL: 1, intervalMS: 26)
+    let simulatedBurst = simulate(synthetic(1_998, nameCount: 666, consecutive: true),
+                                  label: "simulated-burst", batchSize: 3)
+
+    let real = upstream.map { url -> (DNSReplayReport, DNSReplayReport) in
+        let transport = DoHTransport(upstream: url)
+        defer { transport.invalidateAndCancel() }
+        let session = DNSReplay(queue: queue, blocklist: blocklist, allowlist: allowlist, transport: transport)
+        let first = session.run(packets, count: realCount)
+        first.logSummary("real pass 1")
+        let second = session.run(packets, count: realCount)
+        second.logSummary("real pass 2")
+        return (first, second)
+    }
+
     try write(DNSReport(blockedDomains: blocklist.blockedCount, queries: queryCount, blockedQueries: blocked.count,
-                        localNSPerQuery: local, simulatedRTTMS: rtt, simulated: simulated,
-                        realUpstream: upstream, real: real), to: args.one("out"))
+                        localNSPerQuery: local, simulatedRTTMS: rtt, simulatedTTLS: ttl, simulated: simulated,
+                        simulatedCold: simulatedCold, simulatedExpired: simulatedExpired, simulatedBurst: simulatedBurst,
+                        realUpstream: upstream, real: real?.0, realSecondPass: real?.1), to: args.one("out"))
 }
 
 private struct CannedDNS: DNSTransport {
     var queue: DispatchQueue?
     var delayMS: Double = 0
+    var ttl: UInt32
 
     func send(_ query: Data, completion: @escaping (Data?, Error?) -> Void) {
         var response = query
         response[2] |= 0x80  // QR
-        response[7] = 1  // ANCOUNT
-        response.append(contentsOf: [0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1])
+        let type = query[query.count - 3]
+        let rdata: [UInt8]
+        let recordType: UInt8
+        switch type {
+        case 1:
+            recordType = type
+            rdata = [192, 0, 2, 1]
+        case 28:
+            recordType = type
+            rdata = [0x20, 1, 0x0d, 0xb8] + [UInt8](repeating: 0, count: 11) + [1]
+        default:
+            recordType = 6
+            // Compressed MNAME and RNAME, then serial, refresh, retry, expire and minimum.
+            rdata = [0xc0, 12, 0xc0, 12, 0, 0, 0, 1, 0, 0, 14, 16, 0, 0, 2, 88, 0, 1, 81, 128] + ttlBytes
+        }
+        response[recordType == 6 ? 9 : 7] = 1
+        response.append(contentsOf: [0xc0, 12, 0, recordType, 0, 1])
+        response.append(contentsOf: ttlBytes)
+        response.append(contentsOf: [0, UInt8(rdata.count)])
+        response.append(contentsOf: rdata)
         if let queue {
             let response = response
             queue.asyncAfter(deadline: .now() + delayMS / 1_000) { completion(response, nil) }
         } else {
             completion(response, nil)
         }
+    }
+
+    private var ttlBytes: [UInt8] {
+        [UInt8(ttl >> 24), UInt8(truncatingIfNeeded: ttl >> 16),
+         UInt8(truncatingIfNeeded: ttl >> 8), UInt8(truncatingIfNeeded: ttl)]
     }
 }
 
@@ -128,38 +183,51 @@ private final class CountingDNS: DNSTransport {
     }
 }
 
-private func replay(_ packets: [Data], count: Int, queue: DispatchQueue, blocklist: DNSBlocklist,
-                    allowlist: Set<String>, transport: DNSTransport) -> DNSReplayReport {
-    let counting = CountingDNS(transport)
-    let pending = DispatchGroup()
-    var samples = [Double](repeating: 0, count: count)
-    var failures = 0
-    let handler = DNSPacketHandler(queue: queue, blocklist: blocklist, allowlist: allowlist,
-                                   transport: counting) { _, _ in failures += 1 }
+private final class DNSReplay {
+    let queue: DispatchQueue
+    let counting: CountingDNS
+    let handler: DNSPacketHandler
 
-    // Keep the group open until every burst has been issued as well as every reply received.
-    pending.enter()
-    func burst(_ start: Int) {
-        let end = start + min(8, count - start)
-        for index in start..<end {
-            pending.enter()
-            let packet = packets[index % packets.count]
-            let sent = DispatchTime.now().uptimeNanoseconds
-            let outcome = handler.handle(packet) { _, _ in
-                samples[index] = Double(DispatchTime.now().uptimeNanoseconds - sent) / 1_000_000
+    init(queue: DispatchQueue, blocklist: DNSBlocklist, allowlist: Set<String>, transport: DNSTransport) {
+        self.queue = queue
+        counting = CountingDNS(transport)
+        handler = DNSPacketHandler(queue: queue, blocklist: blocklist, allowlist: allowlist, transport: counting)
+    }
+
+    func run(_ packets: [Data], count: Int, batchSize: Int = 8, intervalMS: Int = 2) -> DNSReplayReport {
+        let initialSends = queue.sync { counting.sends }
+        let pending = DispatchGroup()
+        var samples = [Double](repeating: 0, count: count)
+        var failures = 0
+
+        // Keep the group open until every burst has been issued as well as every reply received.
+        pending.enter()
+        func burst(_ start: Int) {
+            let end = start + min(batchSize, count - start)
+            for index in start..<end {
+                pending.enter()
+                let packet = packets[index % packets.count]
+                let sent = DispatchTime.now().uptimeNanoseconds
+                let outcome = handler.handle(packet) { reply, family in
+                    samples[index] = Double(DispatchTime.now().uptimeNanoseconds - sent) / 1_000_000
+                    let flags = family == .ipv4 ? 31 : 51
+                    if reply[flags] & 15 == 2 { failures += 1 }
+                    pending.leave()
+                }
+                precondition(outcome != .ignored, "invalid DNS trace packet")
+            }
+            if end < count {
+                queue.asyncAfter(deadline: .now() + .milliseconds(intervalMS)) { burst(end) }
+            } else {
                 pending.leave()
             }
-            precondition(outcome != .ignored, "invalid DNS trace packet")
         }
-        if end < count {
-            queue.asyncAfter(deadline: .now() + .milliseconds(2)) { burst(end) }
-        } else {
-            pending.leave()
+        queue.async { burst(0) }
+        pending.wait()
+        return queue.sync {
+            DNSReplayReport(upstreamSends: counting.sends - initialSends, failures: failures, samplesMS: samples)
         }
     }
-    queue.async { burst(0) }
-    pending.wait()
-    return queue.sync { DNSReplayReport(upstreamSends: counting.sends, failures: failures, samplesMS: samples) }
 }
 
 private struct TraceQuery {

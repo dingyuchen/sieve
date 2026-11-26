@@ -92,7 +92,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         // them: keep the last settings read successfully.
         guard let settings = try? SettingsStore().load() else { return }
         handler.allowlist = settings.allowlistSet
-        transport.upstream = settings.dnsUpstream.url
+        if transport.upstream != settings.dnsUpstream.url {
+            transport.upstream = settings.dnsUpstream.url
+            handler.clearCache()
+        }
         // Also pick up replacements whose change notification was missed.
         reloadBlocklistIfReplaced()
     }
