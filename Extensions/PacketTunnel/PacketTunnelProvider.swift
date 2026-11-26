@@ -17,33 +17,40 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     static let dnsAddress = "198.18.0.2"
 
     private let queue = DispatchQueue(label: "sieve.tunnel")
-    private var blocklist = DNSBlocklist.empty
+    private var transport: DoHTransport!
+    private var handler: DNSPacketHandler!
     /// Which dns.bin file is loaded (file number + modification date), so a replacement whose
     /// change notification was missed (e.g. the app was killed first) is still picked up.
     private var loadedBlocklistIdentity: String?
-    private var allowlist = Set<String>()
-    private var upstream = DNSUpstream.cloudflare.url
-    private var session: URLSession!
+    private var isRunning = false
     private var observations: [DarwinNotification.Observation] = []
     private var statsTimer: DispatchSourceTimer?
     private var pendingQueries = 0
     private var pendingBlocked = 0
 
     override func startTunnel(options: [String: NSObject]?) async throws {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 5
-        configuration.httpMaximumConnectionsPerHost = 4
-        configuration.waitsForConnectivity = false
-        session = URLSession(configuration: configuration)
-
-        // Subscribe first, then read: a change made in between is either in the read or
-        // triggers a reload (exemptions live only in settings, so none may be missed).
-        observations = [
-            DarwinNotification.dnsBlocklistChanged.observe { [weak self] in self?.queue.async { self?.reloadBlocklist() } },
-            DarwinNotification.settingsChanged.observe { [weak self] in self?.queue.async { self?.reloadSettings() } },
-        ]
         queue.sync {
-            reloadSettings()
+            // Subscribe before reading settings so a concurrent change triggers a reload.
+            observations = [
+                DarwinNotification.dnsBlocklistChanged.observe { [weak self] in self?.queue.async {
+                    guard let self, self.isRunning else { return }
+                    self.reloadBlocklist()
+                } },
+                DarwinNotification.settingsChanged.observe { [weak self] in self?.queue.async { self?.reloadSettings() } },
+            ]
+            let saved = try? SettingsStore().load()
+            // A restart can reuse the last settings if the store is temporarily unavailable.
+            let upstream = saved?.dnsUpstream.url ?? transport?.upstream ?? DNSUpstream.cloudflare.url
+            let blocklist = handler?.blocklist ?? .empty
+            let allowlist = saved?.allowlistSet ?? handler?.allowlist ?? []
+            transport?.invalidateAndCancel()
+            transport = DoHTransport(upstream: upstream)
+            transport.warmConnection()
+            handler = DNSPacketHandler(queue: queue, blocklist: blocklist, allowlist: allowlist,
+                                       transport: transport) { name, error in
+                NSLog("Sieve DNS: upstream failed for \(name): \(error?.localizedDescription ?? "bad response")")
+            }
+            isRunning = true
             reloadBlocklistIfReplaced()
         }
 
@@ -63,9 +70,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func stopTunnel(with reason: NEProviderStopReason) async {
         statsTimer?.cancel()
-        queue.sync { flushStats() }
-        observations = []
-        session?.invalidateAndCancel()
+        queue.sync {
+            isRunning = false
+            observations = []
+            flushStats()
+            transport?.invalidateAndCancel()
+        }
     }
 
     // MARK: Configuration
@@ -74,12 +84,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func reloadBlocklist() {
         let identity = Self.fileIdentity(SharedPaths.current.dnsBlocklist)
         do {
-            blocklist = try DNSBlocklist(contentsOf: SharedPaths.current.dnsBlocklist)
+            handler.blocklist = try DNSBlocklist(contentsOf: SharedPaths.current.dnsBlocklist)
             loadedBlocklistIdentity = identity  // only once loaded: a failed load is retried
-            NSLog("Sieve DNS: loaded \(blocklist.blockedCount) blocked domains")
+            NSLog("Sieve DNS: loaded \(handler.blocklist.blockedCount) blocked domains")
         } catch {
             NSLog("Sieve DNS: no blocklist (\(error)), forwarding everything")
-            blocklist = .empty
+            handler.blocklist = .empty
             loadedBlocklistIdentity = nil
         }
     }
@@ -87,9 +97,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func reloadSettings() {
         // Exemptions live only in settings (not in dns.bin), so a failed read must not drop
         // them: keep the last settings read successfully.
-        guard let settings = try? SettingsStore().load() else { return }
-        allowlist = settings.allowlistSet
-        upstream = settings.dnsUpstream.url
+        guard isRunning, let settings = try? SettingsStore().load() else { return }
+        handler.allowlist = settings.allowlistSet
+        if transport.upstream != settings.dnsUpstream.url {
+            transport.upstream = settings.dnsUpstream.url
+            handler.clearCache()
+            transport.warmConnection()
+        }
         // Also pick up replacements whose change notification was missed.
         reloadBlocklistIfReplaced()
     }
@@ -119,50 +133,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func handle(_ data: Data) {
-        guard let packet = UDPPacket([UInt8](data)), packet.destinationPort == 53,
-              let query = DNSQuery(packet.payload) else { return }
-        pendingQueries += 1
-
-        if shouldBlock(query.name) {
-            pendingBlocked += 1
-            write(packet.reply(with: query.blockedResponse(original: packet.payload)))
-            return
+        let outcome = handler.handle(data) { [weak self] reply, family in
+            let protocolFamily = family == .ipv4 ? AF_INET : AF_INET6
+            self?.packetFlow.writePackets([reply], withProtocols: [NSNumber(value: protocolFamily)])
         }
-        forward(packet, query: query)
-    }
-
-    private func shouldBlock(_ name: String) -> Bool {
-        guard blocklist.blockedCount > 0 else { return false }
-        if !allowlist.isEmpty, Domain.suffixes(of: name).contains(where: { allowlist.contains(String($0)) }) {
-            return false
-        }
-        return blocklist.isBlocked(name)
-    }
-
-    /// RFC 8484 DNS-over-HTTPS (POST, application/dns-message).
-    private func forward(_ packet: UDPPacket, query: DNSQuery) {
-        var request = URLRequest(url: upstream)
-        request.httpMethod = "POST"
-        request.setValue("application/dns-message", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/dns-message", forHTTPHeaderField: "Accept")
-        request.httpBody = Data(packet.payload)
-        session.dataTask(with: request) { [weak self] data, response, error in
-            guard let self else { return }
-            self.queue.async {
-                let ok = (response as? HTTPURLResponse)?.statusCode == 200
-                if let data, ok, data.count >= 12 {
-                    self.write(packet.reply(with: [UInt8](data)))
-                } else {
-                    NSLog("Sieve DNS: upstream failed for \(query.name): \(error?.localizedDescription ?? "bad response")")
-                    self.write(packet.reply(with: query.serverFailure(original: packet.payload)))
-                }
-            }
-        }.resume()
-    }
-
-    private func write(_ packet: UDPPacket) {
-        let family = packet.family == .ipv4 ? AF_INET : AF_INET6
-        packetFlow.writePackets([Data(packet.serialize())], withProtocols: [NSNumber(value: family)])
+        if outcome != .ignored { pendingQueries += 1 }
+        if outcome == .blocked { pendingBlocked += 1 }
     }
 
     // MARK: Stats

@@ -9,3 +9,24 @@ extension Substring {
         return trimmingCharacters(in: .whitespaces)
     }
 }
+
+extension UnsafeRawBufferPointer {
+    @inline(__always)
+    func uint16BE(at offset: Int) -> UInt16 {
+        UInt16(bigEndian: loadUnaligned(fromByteOffset: offset, as: UInt16.self))
+    }
+}
+
+extension UnsafeMutableRawBufferPointer {
+    @inline(__always)
+    func putBE(_ value: UInt16, at offset: Int) {
+        self[offset] = UInt8(value >> 8)
+        self[offset + 1] = UInt8(truncatingIfNeeded: value)
+    }
+
+    @inline(__always)
+    func copy(from source: UnsafeRawBufferPointer, at offset: Int, to destination: Int, count: Int) {
+        baseAddress!.advanced(by: destination).copyMemory(from: source.baseAddress!.advanced(by: offset),
+                                                         byteCount: count)
+    }
+}

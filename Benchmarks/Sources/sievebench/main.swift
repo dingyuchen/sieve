@@ -6,7 +6,11 @@ import Foundation
 //       Fetch lists into DIR (laid out like the App Group container) and time each one.
 //   sievebench compile --root DIR [--iterations N] [--warmup N] [--out FILE]
 //       Time building the DNS blocklist from the downloaded lists.
+//   sievebench queries --root DIR [--queries N] [--iterations N] [--warmup N] [--rtt-ms MS] [--ttl-s SECONDS]
+//                     [--real-upstream URL] [--real-queries N] [--real-rounds N] [--real-warm-lead-ms N] [--transport baseline,warm] [--out FILE]
+//       Time DNS packet handling with local, simulated and optional live upstream replies.
 //   sievebench report --head FILE... [--base FILE...] [--download FILE]
+//                     [--queries-head FILE...] [--queries-base FILE...] [--queries-note TEXT]
 //                     [--base-label TEXT] [--head-label TEXT] [--threshold PERCENT] [--alpha P] [--note TEXT]
 //       Print a Markdown summary, comparing base and head when both are given.
 //
@@ -54,7 +58,7 @@ func readReports<T: Decodable>(_ paths: [String], as type: T.Type) throws -> [T]
 
 let argv = Array(CommandLine.arguments.dropFirst())
 guard let command = argv.first else {
-    log("usage: sievebench download|compile|report ... (see Benchmarks/README.md)")
+    log("usage: sievebench download|compile|queries|report ... (see Benchmarks/README.md)")
     exit(2)
 }
 
@@ -83,6 +87,9 @@ do {
         log(String(format: "  peak memory %.1f MB", Double(report.peakMemoryBytes) / 1_048_576))
         try write(report, to: args.one("out"))
 
+    case "queries":
+        try benchmarkQueries(args)
+
     case "report":
         let head = try readReports(args.all("head"), as: CompileReport.self)
         guard !head.isEmpty else { throw BenchError("missing --head") }
@@ -94,7 +101,10 @@ do {
             headLabel: args.all("head-label").joined(separator: " ").nonEmpty ?? "head",
             threshold: Double(args.one("threshold") ?? "") ?? 10,
             note: args.all("note").joined(separator: " ").nonEmpty,
-            alpha: Double(args.one("alpha") ?? "") ?? 0.05
+            alpha: Double(args.one("alpha") ?? "") ?? 0.05,
+            queriesHead: try readReports(args.all("queries-head"), as: DNSReport.self),
+            queriesBase: try readReports(args.all("queries-base"), as: DNSReport.self),
+            queriesNote: args.all("queries-note").joined(separator: " ").nonEmpty
         )
         print(markdown.render(), terminator: "")
 
