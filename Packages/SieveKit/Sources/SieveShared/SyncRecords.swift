@@ -18,6 +18,9 @@ public struct DownloadRecord: Codable, Equatable, Sendable {
     /// The last check, successful or not.
     public var lastAttempt: Date?
     public var lastError: String?
+    // Separates a failed repair from a failed refresh of previously valid text.
+    var lastAttemptWasCacheRepair: Bool?
+    var wasEnabledLegacyDNSList: Bool?
 
     public init(sha256: String? = nil, etag: String? = nil, lastModified: String? = nil,
                 date: Date? = nil, lastAttempt: Date? = nil, lastError: String? = nil, sourceURL: URL? = nil) {
@@ -43,6 +46,7 @@ public struct DownloadRecord: Codable, Equatable, Sendable {
                              refreshInterval: TimeInterval, retryInterval: TimeInterval,
                              missingTextRetryInterval: TimeInterval) -> Bool {
         guard let record, let attempt = record.lastAttempt ?? record.date else { return true }
+        if !hasText, record.sha256 != nil, record.lastAttemptWasCacheRepair != true { return true }
         if record.lastError != nil {
             let wait = hasText ? retryInterval : missingTextRetryInterval
             return attempt < now.addingTimeInterval(-min(wait, refreshInterval))
@@ -67,12 +71,36 @@ public struct DownloadsStore: Sendable {
             try JSONFile.write(records, to: url)
         }
     }
+
+    func migrateLegacySources(_ legacy: [(config: FilterListConfig, wasDNS: Bool)], current: [FilterListConfig]) throws {
+        guard !legacy.isEmpty else { return }
+        let previous = load()
+        let urls = Dictionary(current.map { ($0.id, $0.url) }, uniquingKeysWith: { first, _ in first })
+        let candidates = legacy.filter { list, wasDNS in
+            guard let record = previous[list.id], record.sourceURL == nil, record.sha256 != nil else { return false }
+            return urls[list.id] == list.url || (wasDNS && list.enabled && record.wasEnabledLegacyDNSList != true)
+        }
+        guard !candidates.isEmpty else { return }
+        try update { records in
+            for (list, wasDNS) in candidates {
+                guard var record = records[list.id], record.sourceURL == nil, let hash = record.sha256 else { continue }
+                // Older builds lack list membership. Retain the old DNS selection as a fallback.
+                if wasDNS, list.enabled { record.wasEnabledLegacyDNSList = true }
+                if urls[list.id] == list.url,
+                   let data = try? Data(contentsOf: paths.listText(id: list.id)), Digest.sha256(data) == hash {
+                    record.sourceURL = list.url
+                }
+                records[list.id] = record
+            }
+        }
+    }
 }
 
 public struct BuildRecord: Codable, Equatable, Sendable {
     public var fingerprint: String
     public var date: Date
     public var dnsDomainCount: Int
+    /// Includes every list read by the build, even if it contributed zero domains.
     public var listDomainCounts: [String: Int]
     public var dnsSHA256: String?
 

@@ -94,8 +94,7 @@ public actor SyncEngine {
             let lists = enabled.filter { list in
                 let record = records[list.id]?.matching(list)
                 let hasText = listDigests[list.id] != nil
-                if force || (record?.sha256 != nil && !hasText) { return true }
-                return DownloadRecord.isDue(record, hasText: hasText,
+                return force || DownloadRecord.isDue(record, hasText: hasText,
                                             refreshInterval: refreshInterval, retryInterval: retryInterval,
                                             missingTextRetryInterval: missingTextRetryInterval)
             }
@@ -108,7 +107,8 @@ public actor SyncEngine {
 
             guard !Task.isCancelled else { return }
             let fingerprint = BuildInputs.fingerprint(settings: settings, listDigests: listDigests)
-            if BuildRecord.load(paths: paths)?.matches(fingerprint: fingerprint, dnsBlocklist: paths.dnsBlocklist) != true {
+            let previousBuild = BuildRecord.load(paths: paths)
+            if previousBuild?.matches(fingerprint: fingerprint, dnsBlocklist: paths.dnsBlocklist) != true {
                 onProgress(Progress(phase: .building, completed: 0, total: 0))
                 do {
                     let build = Task.detached { [compiler] in try compiler.build(settings: settings) }
@@ -119,6 +119,20 @@ public actor SyncEngine {
                     }
                     guard !Task.isCancelled else { return }
                     if again { continue }
+                    if let previousBuild, FileManager.default.fileExists(atPath: paths.dnsBlocklist.path) {
+                        let missing = enabled.filter { list in
+                            guard output.listDigests[list.id] == nil else { return false }
+                            if previousBuild.listDomainCounts.isEmpty, previousBuild.dnsDomainCount > 0 {
+                                return records[list.id]?.wasEnabledLegacyDNSList == true
+                            }
+                            return previousBuild.listDomainCounts[list.id] != nil
+                        }
+                        if !missing.isEmpty {
+                            lastBuildError = "Keeping the current DNS blocklist while these lists are unavailable: "
+                                + missing.map(\.name).joined(separator: ", ")
+                            continue
+                        }
+                    }
                     let builtFingerprint = BuildInputs.fingerprint(settings: settings, listDigests: output.listDigests)
                     _ = try compiler.publish(output, fingerprint: builtFingerprint)
                     lastBuildError = nil

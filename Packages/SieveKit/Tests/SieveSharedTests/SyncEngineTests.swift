@@ -154,10 +154,12 @@ final class SyncEngineTests: XCTestCase {
         await engine.run()
         calls = await downloader.calls
         XCTAssertEqual(calls.filter { $0.id == custom.id }.map { $0.previous?.etag }, [nil, nil, "new-custom", nil])
-        XCTAssertNil(BuildRecord.load(paths: paths)?.listDomainCounts[custom.id])
+        XCTAssertEqual(BuildRecord.load(paths: paths)?.listDomainCounts[custom.id], 1)
+        let buildError = await engine.lastBuildError
+        XCTAssertNotNil(buildError)
     }
 
-    func testRestoresListWhenInterruptedRefreshRecoversTheOriginalBytes() async throws {
+    func testInterruptedRefreshPreservesPublishedRulesAndBacksOffAfterRepairFailure() async throws {
         let paths = try fixture()
         let settings = SettingsStore(paths: paths)
         let list = FilterListConfig(id: "test", name: "Test", url: URL(string: "https://example.com/list")!,
@@ -173,20 +175,25 @@ final class SyncEngineTests: XCTestCase {
         await engine.run()
         XCTAssertTrue(try DNSBlocklist(contentsOf: paths.dnsBlocklist).isBlocked("original.example"))
 
-        // Simulate a refresh interrupted after the same URL's text was replaced.
+        let originalRecord = try XCTUnwrap(BuildRecord.load(paths: paths))
+        // Simulate an interrupted refresh after a recent ordinary failure.
+        let store = DownloadsStore(paths: paths)
+        try store.update { $0[list.id]?.lastError = "Previous refresh failed" }
         try Data("||interrupted.example^".utf8).write(to: paths.listText(id: list.id), options: .atomic)
         try settings.update { $0.userRules = "||user.example^" }
         await engine.run()
-        let withoutList = try DNSBlocklist(contentsOf: paths.dnsBlocklist)
-        XCTAssertTrue(withoutList.isBlocked("user.example"))
-        XCTAssertFalse(withoutList.isBlocked("original.example"))
-        XCTAssertFalse(withoutList.isBlocked("interrupted.example"))
-        let fingerprint = BuildInputs.fingerprint(settings: try settings.load(), listDigests: [:])
-        XCTAssertEqual(BuildRecord.load(paths: paths)?.fingerprint, fingerprint)
+        let preserved = try DNSBlocklist(contentsOf: paths.dnsBlocklist)
+        XCTAssertTrue(preserved.isBlocked("original.example"))
+        XCTAssertFalse(preserved.isBlocked("interrupted.example"))
+        XCTAssertEqual(BuildRecord.load(paths: paths), originalRecord)
         var requests = await downloader.calls
         XCTAssertEqual(requests.count, 2)
         XCTAssertNil(requests.last?.previous)
 
+        await engine.run()
+        requests = await downloader.calls
+        XCTAssertEqual(requests.count, 2, "a failed repair waits for its retry interval")
+        try store.update { $0[list.id]?.lastAttempt = .now.addingTimeInterval(-120) }
         await engine.run()
         let restored = try DNSBlocklist(contentsOf: paths.dnsBlocklist)
         XCTAssertTrue(restored.isBlocked("original.example"))
@@ -195,6 +202,80 @@ final class SyncEngineTests: XCTestCase {
         requests = await downloader.calls
         XCTAssertEqual(requests.count, 3)
         XCTAssertNil(requests.last?.previous)
+    }
+
+    func testOfflineUpgradeUsesVerifiedLegacyDNSCache() async throws {
+        let paths = try fixture()
+        let list = try legacyDNSFixture(paths)
+        let downloader = ScriptedDownloader([list.id: [.failed("offline")]])
+        let engine = SyncEngine(paths: paths, downloader: downloader, compiler: FilterUpdater(paths: paths))
+        await engine.run(forceDownload: true)
+
+        let calls = await downloader.calls
+        XCTAssertEqual(calls.first?.previous?.etag, "legacy")
+        XCTAssertEqual(calls.first?.previous?.sourceURL, list.url)
+        XCTAssertTrue(try DNSBlocklist(contentsOf: paths.dnsBlocklist).isBlocked("legacy.example"))
+        XCTAssertEqual(BuildRecord.load(paths: paths)?.listDomainCounts[list.id], 1)
+    }
+
+    func testOfflineUpgradePreservesOldDNSUntilUnavailableListIsDisabled() async throws {
+        let paths = try fixture()
+        let list = try legacyDNSFixture(paths)
+        let previous = try XCTUnwrap(BuildRecord.load(paths: paths))
+        let dns = try Data(contentsOf: paths.dnsBlocklist)
+        try Data("||unverified.example^".utf8).write(to: paths.listText(id: list.id), options: .atomic)
+        let settings = SettingsStore(paths: paths)
+        // Saving settings before sync must preserve the legacy list provenance.
+        try settings.update { $0.userRules = "||user.example^" }
+        let downloader = ScriptedDownloader([list.id: [.failed("offline")]])
+        let engine = SyncEngine(paths: paths, downloader: downloader, compiler: FilterUpdater(paths: paths))
+        await engine.run()
+        let calls = await downloader.calls
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertNil(calls.first?.previous)
+        XCTAssertEqual(try Data(contentsOf: paths.dnsBlocklist), dns)
+        XCTAssertEqual(BuildRecord.load(paths: paths), previous)
+        let error = await engine.lastBuildError
+        XCTAssertNotNil(error)
+
+        try settings.update { value in
+            let index = try XCTUnwrap(value.lists.firstIndex { $0.id == list.id })
+            value.lists[index].enabled = false
+        }
+        await engine.run()
+        let updated = try DNSBlocklist(contentsOf: paths.dnsBlocklist)
+        XCTAssertFalse(updated.isBlocked("legacy.example"))
+        XCTAssertTrue(updated.isBlocked("user.example"))
+        XCTAssertNotEqual(BuildRecord.load(paths: paths), previous)
+        let clearedError = await engine.lastBuildError
+        XCTAssertNil(clearedError)
+    }
+
+    private func legacyDNSFixture(_ paths: SharedPaths) throws -> FilterListConfig {
+        let list = try XCTUnwrap(FilterCatalog.entry(id: "adguard-dns"))
+        let settings = SettingsStore(paths: paths)
+        try settings.update { value in
+            let index = try XCTUnwrap(value.lists.firstIndex { $0.id == list.id })
+            value.lists[index].enabled = true
+        }
+        let bytes = try Data(contentsOf: paths.settings)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        var lists = try XCTUnwrap(json["lists"] as? [[String: Any]])
+        let index = try XCTUnwrap(lists.firstIndex { $0["id"] as? String == list.id })
+        lists[index]["target"] = ["dns": [String: String]()]
+        json["lists"] = lists
+        try JSONSerialization.data(withJSONObject: json).write(to: paths.settings)
+
+        let data = Data("||legacy.example^".utf8)
+        try data.write(to: paths.listText(id: list.id))
+        try DownloadsStore(paths: paths).update {
+            $0[list.id] = DownloadRecord(sha256: Digest.sha256(data), etag: "legacy", date: .now)
+        }
+        var builder = DNSBlocklistBuilder()
+        builder.add(listText: String(decoding: data, as: UTF8.self))
+        try builder.build().write(to: paths.dnsBlocklist)
+        try Data(#"{"fingerprint":"legacy","date":0,"dnsDomainCount":1}"#.utf8).write(to: paths.build)
+        return list
     }
 
     func testUnchangedDownloadsSkipBuild() async throws {
