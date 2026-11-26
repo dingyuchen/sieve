@@ -110,9 +110,17 @@ public struct BuildRecord: Codable, Equatable, Sendable {
 }
 
 public enum BuildInputs {
-    private static let compilerVersion = 4
+    private static let compilerVersion = 5
 
     public static func fingerprint(settings: SieveSettings, downloads: [String: DownloadRecord]) -> String {
+        var listDigests: [String: String] = [:]
+        for list in settings.lists where list.enabled {
+            listDigests[list.id] = downloads[list.id]?.matching(list)?.sha256
+        }
+        return fingerprint(settings: settings, listDigests: listDigests)
+    }
+
+    static func fingerprint(settings: SieveSettings, listDigests: [String: String]) -> String {
         var data = Data()
 
         // Length-prefix each field so delimiters embedded in user input cannot change the framing.
@@ -125,7 +133,7 @@ public enum BuildInputs {
         for list in settings.lists.filter(\.enabled).sorted(by: { $0.id < $1.id }) {
             append(list.id)
             append(list.url.absoluteString)
-            append(downloads[list.id]?.matching(list)?.sha256 ?? "none")
+            append(listDigests[list.id] ?? "none")
         }
         append(settings.userRules)
         return Digest.sha256(data)
