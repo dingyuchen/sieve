@@ -2,7 +2,7 @@
 
 `sievebench` runs on macOS. It times downloads with `FilterUpdater.download` and measures how long `DNSBlocklistBuilder` takes to parse the downloaded lists and serialize the DNS blocklist. The report includes the process's peak physical footprint, blocked domain count, and binary size.
 
-`sievebench dns` separately times how the packet tunnel handles DNS queries; see [DNS query handling](#dns-query-handling).
+`sievebench queries` separately times how the packet tunnel handles DNS queries; see [Query handling](#query-handling).
 
 The Benchmark workflow runs on every pull request and updates the report comment on each push. Fork pull requests get the report in the job summary.
 
@@ -39,13 +39,13 @@ Both arguments accept multiple files and combine their timing samples.
 
 The raw JSON results and Markdown report are uploaded as the `list-benchmark` artifact.
 
-## DNS query handling
+## Query handling
 
-Run `dns` against a download root containing DNS lists, such as `adguard-dns`.
+Run `queries` against a root filled by `download`. It builds the blocklist from those lists, then replays a query trace through the tunnel's DNS handler.
 
 ```sh
-$B dns --root /tmp/sieve-lists --out /tmp/dns-baseline.json
-$B dns --root /tmp/sieve-lists --real-upstream https://cloudflare-dns.com/dns-query
+$B queries --root /tmp/sieve-lists --out /tmp/queries.json
+$B queries --root /tmp/sieve-lists --real-upstream https://cloudflare-dns.com/dns-query
 ```
 
 - The local stage runs a seeded trace of 200,000 packets through the tunnel's shared DNS handler with synchronous canned upstream replies. It reports ns/query for the mixed, blocked-only and forwarded-only traces over five measured iterations after one warm-up. Forwarded names are served from the response cache after their first occurrence. Use `--queries`, `--iterations` and `--warmup` to change those counts.

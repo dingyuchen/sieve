@@ -6,8 +6,8 @@ import Foundation
 //       Fetch lists into DIR (laid out like the App Group container) and time each one.
 //   sievebench compile --root DIR [--iterations N] [--warmup N] [--out FILE]
 //       Time building the DNS blocklist from the downloaded lists.
-//   sievebench dns --root DIR [--queries N] [--iterations N] [--warmup N] [--rtt-ms MS] [--ttl-s SECONDS]
-//                 [--real-upstream URL] [--real-queries N] [--real-rounds N] [--real-warm-lead-ms N] [--transport baseline,warm] [--out FILE]
+//   sievebench queries --root DIR [--queries N] [--iterations N] [--warmup N] [--rtt-ms MS] [--ttl-s SECONDS]
+//                     [--real-upstream URL] [--real-queries N] [--real-rounds N] [--real-warm-lead-ms N] [--transport baseline,warm] [--out FILE]
 //       Time DNS packet handling with local, simulated and optional live upstream replies.
 //   sievebench report --head FILE... [--base FILE...] [--download FILE]
 //                     [--base-label TEXT] [--head-label TEXT] [--threshold PERCENT] [--alpha P] [--note TEXT]
@@ -57,7 +57,7 @@ func readReports<T: Decodable>(_ paths: [String], as type: T.Type) throws -> [T]
 
 let argv = Array(CommandLine.arguments.dropFirst())
 guard let command = argv.first else {
-    log("usage: sievebench download|compile|dns|report ... (see Benchmarks/README.md)")
+    log("usage: sievebench download|compile|queries|report ... (see Benchmarks/README.md)")
     exit(2)
 }
 
@@ -86,8 +86,8 @@ do {
         log(String(format: "  peak memory %.1f MB", Double(report.peakMemoryBytes) / 1_048_576))
         try write(report, to: args.one("out"))
 
-    case "dns":
-        try benchmarkDNS(args)
+    case "queries":
+        try benchmarkQueries(args)
 
     case "report":
         let head = try readReports(args.all("head"), as: CompileReport.self)

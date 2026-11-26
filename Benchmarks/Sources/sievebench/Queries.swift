@@ -34,7 +34,7 @@ private struct DNSReport: Encodable {
     let realWarmLeadMS: Int?
 }
 
-func benchmarkDNS(_ args: Arguments) throws {
+func benchmarkQueries(_ args: Arguments) throws {
     let root = URL(fileURLWithPath: try args.required("root"))
     let queryCount = try args.int("queries", default: 200_000)
     let iterations = try args.int("iterations", default: 5)
