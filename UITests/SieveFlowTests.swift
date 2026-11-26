@@ -165,6 +165,11 @@ final class SieveFlowTests: XCTestCase {
 
         let dns = app.switches.matching(NSPredicate(format: "label BEGINSWITH 'DNS protection'")).firstMatch
         waitFor(dns)
+        // On a device the configuration may already be installed and on from an earlier run.
+        if dns.value as? String == "1" {
+            sieve.flip(dns)
+            waitUntil(timeout: 10, "DNS protection should turn off first") { dns.value as? String == "0" }
+        }
         XCTAssertEqual(dns.value as? String, "0")
         sieve.flip(dns)
 
@@ -188,9 +193,11 @@ final class SieveFlowTests: XCTestCase {
         #else
         // On a device with a passcode, iOS asks for it before saving the VPN configuration
         // (only the first time). Give whoever runs the flow time to enter it.
+        // Sieve's switch turns on before the configuration is saved, so wait for the tunnel's own
+        // status. It reads "Active" only after the passcode sheet is done; touching Sieve while
+        // that sheet is up dismisses it and iOS reports the permission as denied.
         waitUntil(timeout: 90, "DNS protection should start, or show why it couldn't") {
-            dnsError.exists || (dns.value as? String == "1" && app.buttons.matching(
-                NSPredicate(format: "label BEGINSWITH 'Upstream resolver'")).firstMatch.exists)
+            dnsError.exists || dns.label.hasSuffix("Active")
         }
         XCTAssertFalse(dnsError.exists, "DNS protection should start successfully: \(dnsError.label)")
         XCTAssertEqual(dns.value as? String, "1", "DNS switch should stay on")
