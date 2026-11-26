@@ -2,7 +2,7 @@
 import Foundation
 import SieveShared
 
-private struct DNSReplayReport: Encodable {
+struct DNSReplayReport: Codable {
     let upstreamSends: Int
     let failures: Int
     let samplesMS: [Double]
@@ -15,8 +15,8 @@ private struct DNSReplayReport: Encodable {
     }
 }
 
-private struct DNSReport: Encodable {
-    let date = Date()
+struct DNSReport: Codable {
+    var date = Date()
     let blockedDomains: Int
     let queries: Int
     let blockedQueries: Int
@@ -154,13 +154,13 @@ private enum DNSColdVariant: String {
     case baseline, warm
 }
 
-private struct DNSColdRound: Encodable {
+struct DNSColdRound: Codable {
     let first: DNSReplayReport
     let rest: DNSReplayReport
     let metrics: [DNSConnectionMetric]
 }
 
-private struct DNSConnectionMetric: Encodable {
+struct DNSConnectionMetric: Codable {
     let protocolName: String
     let reused: Bool
     let handshake: Bool

@@ -1,7 +1,7 @@
 import Foundation
 
-/// Renders compile results (and optionally a download report) as Markdown for a PR comment.
-/// Several compile files per side are merged, so the workflow can interleave base and head
+/// Renders compile, query, and download results as Markdown for a PR comment.
+/// Several files per side are merged, so the workflow can interleave base and head
 /// rounds and spread runner drift over both.
 struct MarkdownReport {
     var base: [CompileReport]
@@ -17,6 +17,9 @@ struct MarkdownReport {
     var minimumDelta: Double = 0.02
     /// …and timing changes whose Welch's t-test p-value is at least this.
     var alpha: Double = 0.05
+    var queriesHead: [DNSReport] = []
+    var queriesBase: [DNSReport] = []
+    var queriesNote: String?
 
     func render() -> String {
         var lines: [String] = []
@@ -101,7 +104,78 @@ struct MarkdownReport {
         lines.append("- **(1 run)**: one measurement per side. Its change shows a direction only and is never flagged.")
         lines.append("")
         lines.append("</details>")
+        lines.append(contentsOf: queriesSection())
         return lines.joined(separator: "\n") + "\n"
+    }
+
+    private func queriesSection() -> [String] {
+        guard !queriesHead.isEmpty else { return [] }
+        let hasBase = !queriesBase.isEmpty
+        let minimumLocalDelta = 20.0
+        var lines = ["", "## Query handling", ""]
+        if let queriesNote { lines += ["> \(queriesNote)", ""] }
+        if hasBase {
+            lines.append("\(baseLabel) → \(headLabel), lower is better. Local changes are flagged at \(format(threshold))% and \(Int(minimumLocalDelta)) ns or more, with Welch's t-test p < \(alpha).")
+        } else {
+            lines.append("Results for \(headLabel), lower is better. There was no base query result to compare with.")
+        }
+
+        lines += ["", "### Local processing (ns/query)", ""]
+        lines += hasBase
+            ? ["| Trace | Base (mean ± σ) | Head (mean ± σ) | Change (mean) |", "|---|---:|---:|---:|"]
+            : ["| Trace | Mean ± σ |", "|---|---:|"]
+        for trace in ["mixed", "blocked", "forwarded"] {
+            let head = queriesHead.flatMap { $0.localNSPerQuery[trace] ?? [] }
+            let base = queriesBase.flatMap { $0.localNSPerQuery[trace] ?? [] }
+            if hasBase {
+                var delta = "–"
+                if !base.isEmpty, !head.isEmpty {
+                    if min(base.count, head.count) > 1 {
+                        delta = change(from: mean(base), to: mean(head), absoluteFloor: minimumLocalDelta,
+                                       p: welchTTestPValue(base, head)).0
+                    } else {
+                        delta = change(from: mean(base), to: mean(head), absoluteFloor: .infinity).0 + " (insufficient runs for Welch's t-test)"
+                    }
+                }
+                lines.append("| \(trace) | \(nanosecondSpread(base)) | \(nanosecondSpread(head)) | \(delta) |")
+            } else {
+                lines.append("| \(trace) | \(nanosecondSpread(head)) |")
+            }
+        }
+
+        lines += ["", "### Simulated upstream", "",
+                  "The fixed fake upstream RTT dominates replay latency, so these measurements are informational. Sends are averaged per round.", ""]
+        lines += hasBase
+            ? ["| Stage | p50 (ms), base → head | p95 (ms), base → head | Upstream sends, base → head |", "|---|---:|---:|---:|"]
+            : ["| Stage | p50 (ms) | p95 (ms) | Upstream sends |", "|---|---:|---:|---:|"]
+        let stages: [(String, KeyPath<DNSReport, DNSReplayReport>)] = [
+            ("simulated", \.simulated), ("simulated-cold", \.simulatedCold),
+            ("simulated-expired", \.simulatedExpired), ("simulated-burst", \.simulatedBurst),
+        ]
+        for (stage, keyPath) in stages {
+            let head = queriesHead.map { $0[keyPath: keyPath] }
+            let base = queriesBase.map { $0[keyPath: keyPath] }
+            let headSamples = head.flatMap(\.samplesMS)
+            let baseSamples = base.flatMap(\.samplesMS)
+            let latencies = [50.0, 95.0].map { rank in
+                replayChange(from: baseSamples.isEmpty ? nil : percentile(baseSamples, rank),
+                             to: headSamples.isEmpty ? nil : percentile(headSamples, rank),
+                             formatValue: { String(format: "%.3f", $0) })
+            }
+            let sends = replayChange(from: base.isEmpty ? nil : mean(base.map { Double($0.upstreamSends) }),
+                                     to: mean(head.map { Double($0.upstreamSends) }),
+                                     formatValue: { $0.rounded() == $0 ? count(Int($0)) : format($0) })
+            lines.append("| \(stage) | \(latencies[0]) | \(latencies[1]) | \(sends) |")
+        }
+        return lines
+    }
+
+    private func replayChange(from base: Double?, to head: Double?, formatValue: (Double) -> String) -> String {
+        let headText = head.map(formatValue) ?? "–"
+        guard !queriesBase.isEmpty else { return headText }
+        let values = "\(base.map(formatValue) ?? "–") → \(headText)"
+        guard let base, let head else { return values }
+        return values + ", " + change(from: base, to: head, absoluteFloor: .infinity).0
     }
 
     private func outputSection() -> [String] {
@@ -169,6 +243,12 @@ private func spread(_ values: [Double]) -> String {
 }
 
 private func format(_ value: Double) -> String { String(format: "%.1f", value) }
+
+private func nanosecondSpread(_ values: [Double]) -> String {
+    guard !values.isEmpty else { return "–" }
+    let center = format(mean(values))
+    return values.count > 1 ? center + " ± " + format(standardDeviation(values)) : center
+}
 
 private func duration(_ seconds: Double) -> String {
     seconds >= 1 ? String(format: "%.2f s", seconds) : String(format: "%.0f ms", seconds * 1000)

@@ -1,7 +1,7 @@
 name: Benchmark
 
-# Times downloading the default filter lists and building the DNS blocklist on the PR's head and on its
-# base branch, then posts the comparison as a PR comment (and the job summary).
+# Times list downloads, DNS blocklist builds, and query handling, then posts the base/head
+# comparison as a PR comment (and the job summary).
 # See Benchmarks/README.md.
 
 on:
@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Measured DNS builds per round. Two rounds per side.
+  # Measured DNS builds per round. Both benchmarks run two rounds per side.
   ITERATIONS: 4
 
 jobs:
@@ -85,9 +85,34 @@ jobs:
           done
           echo "base_ok=$base_ok" >> "$GITHUB_OUTPUT"
 
+      - name: Benchmark DNS query handling
+        id: queries
+        env:
+          BASE_OK: ${{ steps.base.outcome == 'success' }}
+        run: |
+          queries_base_ok=$BASE_OK
+          for round in 1 2; do
+            order=$([ "$round" = 1 ] && echo "base head" || echo "head base")
+            for side in $order; do
+              if [ "$side" = base ] && [ "$queries_base_ok" != true ]; then continue; fi
+              echo "::group::$side, round $round"
+              if ! "$side/Benchmarks/.build/release/sievebench" queries \
+                --root "$RUNNER_TEMP/lists" \
+                --out "$RUNNER_TEMP/results/queries-$side-$round.json"; then
+                [ "$side" = head ] && exit 1
+                echo "::warning::The query benchmark failed on the base branch, so only PR query results are reported."
+                queries_base_ok=false
+                rm -f "$RUNNER_TEMP"/results/queries-base-*.json
+              fi
+              echo "::endgroup::"
+            done
+          done
+          echo "queries_base_ok=$queries_base_ok" >> "$GITHUB_OUTPUT"
+
       - name: Write report
         env:
           BASE_OK: ${{ steps.compile.outputs.base_ok }}
+          QUERIES_BASE_OK: ${{ steps.queries.outputs.queries_base_ok }}
           EVENT: ${{ github.event_name }}
           BASE_REF: ${{ github.event.pull_request.base.ref }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -95,11 +120,20 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           args=(--head "$RUNNER_TEMP"/results/head-*.json --download "$RUNNER_TEMP/download.json")
+          args+=(--queries-head "$RUNNER_TEMP"/results/queries-head-*.json)
           args+=(--head-label "${PR_NUMBER:+#$PR_NUMBER }(${HEAD_SHA:0:7})")
+          if [ "$BASE_OK" = true ] || [ "$QUERIES_BASE_OK" = true ]; then
+            args+=(--base-label "\`$BASE_REF\` (${BASE_SHA:0:7})")
+          fi
           if [ "$BASE_OK" = true ]; then
-            args+=(--base "$RUNNER_TEMP"/results/base-*.json --base-label "\`$BASE_REF\` (${BASE_SHA:0:7})")
+            args+=(--base "$RUNNER_TEMP"/results/base-*.json)
           elif [ "$EVENT" = pull_request ]; then
             args+=(--note "The benchmark couldn't build or run against \`$BASE_REF\` (${BASE_SHA:0:7}), so only this PR was measured. See the job log.")
+          fi
+          if [ "$QUERIES_BASE_OK" = true ]; then
+            args+=(--queries-base "$RUNNER_TEMP"/results/queries-base-*.json)
+          elif [ "$EVENT" = pull_request ]; then
+            args+=(--queries-note "The query benchmark couldn't run against \`$BASE_REF\` (${BASE_SHA:0:7}), so only this PR was measured. See the job log.")
           fi
           {
             echo '<!-- sieve-list-benchmark -->'

@@ -10,6 +10,7 @@ import Foundation
 //                     [--real-upstream URL] [--real-queries N] [--real-rounds N] [--real-warm-lead-ms N] [--transport baseline,warm] [--out FILE]
 //       Time DNS packet handling with local, simulated and optional live upstream replies.
 //   sievebench report --head FILE... [--base FILE...] [--download FILE]
+//                     [--queries-head FILE...] [--queries-base FILE...] [--queries-note TEXT]
 //                     [--base-label TEXT] [--head-label TEXT] [--threshold PERCENT] [--alpha P] [--note TEXT]
 //       Print a Markdown summary, comparing base and head when both are given.
 //
@@ -100,7 +101,10 @@ do {
             headLabel: args.all("head-label").joined(separator: " ").nonEmpty ?? "head",
             threshold: Double(args.one("threshold") ?? "") ?? 10,
             note: args.all("note").joined(separator: " ").nonEmpty,
-            alpha: Double(args.one("alpha") ?? "") ?? 0.05
+            alpha: Double(args.one("alpha") ?? "") ?? 0.05,
+            queriesHead: try readReports(args.all("queries-head"), as: DNSReport.self),
+            queriesBase: try readReports(args.all("queries-base"), as: DNSReport.self),
+            queriesNote: args.all("queries-note").joined(separator: " ").nonEmpty
         )
         print(markdown.render(), terminator: "")
 

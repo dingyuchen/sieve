@@ -2,7 +2,7 @@
 
 `sievebench` runs on macOS. It times downloads with `FilterUpdater.download` and measures how long `DNSBlocklistBuilder` takes to parse the downloaded lists and serialize the DNS blocklist. The report includes the process's peak physical footprint, blocked domain count, and binary size.
 
-`sievebench queries` separately times how the packet tunnel handles DNS queries; see [Query handling](#query-handling).
+`sievebench queries` times how the packet tunnel handles DNS queries. See [Query handling](#query-handling).
 
 The Benchmark workflow runs on every pull request and updates the report comment on each push. Fork pull requests get the report in the job summary.
 
@@ -32,16 +32,18 @@ Both arguments accept multiple files and combine their timing samples.
 
 ## How CI compares revisions
 
-- The workflow copies the PR's harness into the base checkout. It uses the DNS builder API available in both versions of SieveKit. If the base build or run fails, the report shows the head results and links to the run.
+- The workflow copies the PR's harness into the base checkout and builds it against the base version of SieveKit. If that build fails, both benchmarks show head results only. If a base benchmark fails at runtime, only that benchmark falls back to head results.
 - The head downloads the default lists once and shares the files with the base. Failed downloads are listed in the report. A fingerprint covers the bytes of each successfully downloaded list, and changes between revisions are shown only when the fingerprints match.
-- Each side gets two rounds of four measured builds and one warm-up build per round. The second round reverses base and head order to reduce runner drift.
+- Each benchmark runs two rounds per side. The first round runs base then head, and the second reverses the order to reduce runner drift. Each blocklist round has four measured builds and one warm-up build.
 - The report compares mean build times with standard deviations and shows the interpolated p99. A time regression must be at least 10% and 20 ms, with Welch's t-test p < 0.05. Peak memory changes are flagged at 10% and 1 MiB. The workflow reports regressions without failing the job.
+- Each query round uses the defaults: 200,000 packets, five measured local iterations after one warm-up, a 25 ms simulated upstream RTT, and a 60-second TTL (one second for the expiry stage). CI leaves `--real-upstream` unset.
+- The query comparison merges local iteration samples across rounds for the mixed, blocked and forwarded traces. It flags a local regression at 10% and 20 ns/query or more, with Welch's t-test p < 0.05. It also compares p50 and p95 across pooled replay samples and the mean upstream sends per round for each simulated stage. Those comparisons are informational because the fixed fake RTT dominates replay latency.
 
 The raw JSON results and Markdown report are uploaded as the `list-benchmark` artifact.
 
 ## Query handling
 
-Run `queries` against a root filled by `download`. It builds the blocklist from those lists, then replays a query trace through the tunnel's DNS handler.
+CI runs `queries` against the same downloaded lists used for the blocklist benchmark. To run it locally, pass a root filled by `download`. It builds the blocklist from those lists, then replays a query trace through the tunnel's DNS handler.
 
 ```sh
 $B queries --root /tmp/sieve-lists --out /tmp/queries.json
@@ -58,3 +60,5 @@ $B queries --root /tmp/sieve-lists --real-upstream https://cloudflare-dns.com/dn
 - The default `--transport baseline,warm` compares the production DoH transport with and without a warmup query. The summary shows negotiated protocols, connection reuse and handshakes from URLSession metrics.
 
 The summary goes to stderr. JSON contains every measured local iteration and replay latency sample, with upstream send and failure counts. Use `--out FILE` to save it, or omit the option to write it to stdout.
+
+Pass the query JSON to `report` alongside the compile results with `--queries-head FILE...` and optionally `--queries-base FILE...`. Use `--queries-note TEXT` to explain a missing base comparison.
