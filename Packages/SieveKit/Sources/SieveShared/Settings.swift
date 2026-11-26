@@ -82,33 +82,21 @@ public struct SieveSettings: Codable, Hashable, Sendable {
         dnsUpstream = try values.decode(DNSUpstream.self, forKey: .dnsUpstream)
     }
 
-    static func legacyLists(from data: Data) throws -> [(config: FilterListConfig, wasDNS: Bool)] {
-        struct StoredLists: Decodable { let lists: [StoredList] }
-        return try JSONDecoder().decode(StoredLists.self, from: data).lists.compactMap {
-            guard let target = $0.target else { return nil }
-            if case .dns = target { return ($0.original, true) }
-            return ($0.original, false)
-        }
-    }
-
     private struct StoredList: Decodable {
         private enum CodingKeys: String, CodingKey { case target }
 
         // The old target enum encoded its associated shard as a string.
-        enum LegacyTarget: Decodable {
+        private enum LegacyTarget: Decodable {
             case contentBlocker(String)
             case dns
         }
 
-        let original: FilterListConfig
-        let target: LegacyTarget?
         let list: FilterListConfig?
 
         init(from decoder: Decoder) throws {
             let values = try decoder.container(keyedBy: CodingKeys.self)
-            target = try values.decodeIfPresent(LegacyTarget.self, forKey: .target)
-            original = try FilterListConfig(from: decoder)
-            var config = original
+            let target = try values.decodeIfPresent(LegacyTarget.self, forKey: .target)
+            var config = try FilterListConfig(from: decoder)
             if case .contentBlocker? = target {
                 // Keep custom URLs for users to opt back into after checking their DNS rules.
                 guard config.isCustom else {
@@ -181,12 +169,12 @@ public struct SettingsStore: Sendable {
 
     func load(preferredLanguages: [String]) throws -> SieveSettings {
         do {
-            if let settings = try Coordinated.read(paths.settings, read) {
+            if let settings = try Coordinated.read(paths.settings, Self.read) {
                 return settings
             }
             return try Coordinated.write(paths.settings) { url in
                 // Another process may have created settings since the read.
-                if let settings = try read(url) { return settings }
+                if let settings = try Self.read(url) { return settings }
                 let settings = Self.initialSettings(preferredLanguages: preferredLanguages)
                 try JSONFile.write(settings, to: url)
                 return settings
@@ -202,7 +190,7 @@ public struct SettingsStore: Sendable {
     @discardableResult
     public func update<T>(_ body: (inout SieveSettings) throws -> T) throws -> T {
         let (result, changed) = try Coordinated.write(paths.settings) { url in
-            let original = try read(url)
+            let original = try Self.read(url)
             var settings = original ?? Self.initialSettings(preferredLanguages: Locale.preferredLanguages)
             let result = try body(&settings)
             guard settings != original else { return (result, false) }
@@ -218,7 +206,7 @@ public struct SettingsStore: Sendable {
         let kept = paths.root.appendingPathComponent("settings.damaged-\(UUID().uuidString).json")
         let movedTo: URL? = try Coordinated.write(paths.settings, options: .forMoving) { url in
             do {
-                _ = try read(url)
+                _ = try Self.read(url)
                 return nil
             } catch ReadError.damaged {
                 try FileManager.default.moveItem(at: url, to: kept)
@@ -233,7 +221,7 @@ public struct SettingsStore: Sendable {
         SieveSettings(lists: FilterCatalog.firstLaunchLists(preferredLanguages: preferredLanguages))
     }
 
-    private func read(_ url: URL) throws -> SieveSettings? {
+    private static func read(_ url: URL) throws -> SieveSettings? {
         let data: Data
         do {
             data = try Data(contentsOf: url)
@@ -249,7 +237,6 @@ public struct SettingsStore: Sendable {
             throw ReadError.damaged(error)
         }
         settings.mergeCatalog()
-        try DownloadsStore(paths: paths).migrateLegacySources(SieveSettings.legacyLists(from: data), current: settings.lists)
         return settings
     }
 }

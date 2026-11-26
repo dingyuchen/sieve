@@ -84,17 +84,19 @@ public actor SyncEngine {
             again = false
             guard !Task.isCancelled, let settings = try? SettingsStore(paths: paths).load() else { return }
             let updater = FilterUpdater(paths: paths)
-            let downloads = DownloadsStore(paths: paths)
-            let records = downloads.load()
             let enabled = settings.lists.filter(\.enabled)
-            var listDigests = updater.verifiedDigests(for: enabled, records: records)
+            try? updater.adoptLegacyText(for: enabled)
+            var cache = updater.cacheState(for: enabled)
             // Due per list, so a list that keeps failing doesn't make every run fetch all the others.
             let force = forceDownloadRequested
             forceDownloadRequested = false
             let lists = enabled.filter { list in
-                let record = records[list.id]?.matching(list)
-                let hasText = listDigests[list.id] != nil
-                return force || DownloadRecord.isDue(record, hasText: hasText,
+                let record = cache.records[list.id]
+                let matchesSource = record?.sourceURL == list.url
+                let attemptedSource = record?.lastAttemptURL == list.url
+                let hasText = matchesSource && cache.digests[list.id] != nil
+                let retryRecord = matchesSource || attemptedSource ? record : nil
+                return force || DownloadRecord.isDue(retryRecord, hasText: hasText,
                                             refreshInterval: refreshInterval, retryInterval: retryInterval,
                                             missingTextRetryInterval: missingTextRetryInterval)
             }
@@ -102,11 +104,11 @@ public actor SyncEngine {
                 onProgress(Progress(phase: .downloading, completed: 0, total: lists.count))
                 _ = await updater.download(lists, using: downloader)
                 guard !Task.isCancelled else { return }
-                listDigests = updater.verifiedDigests(for: enabled, records: downloads.load())
+                cache = updater.cacheState(for: enabled)
             }
 
             guard !Task.isCancelled else { return }
-            let fingerprint = BuildInputs.fingerprint(settings: settings, listDigests: listDigests)
+            let fingerprint = BuildInputs.fingerprint(settings: settings, listDigests: cache.digests)
             let previousBuild = BuildRecord.load(paths: paths)
             if previousBuild?.matches(fingerprint: fingerprint, dnsBlocklist: paths.dnsBlocklist) != true {
                 onProgress(Progress(phase: .building, completed: 0, total: 0))
@@ -119,20 +121,6 @@ public actor SyncEngine {
                     }
                     guard !Task.isCancelled else { return }
                     if again { continue }
-                    if let previousBuild, FileManager.default.fileExists(atPath: paths.dnsBlocklist.path) {
-                        let missing = enabled.filter { list in
-                            guard output.listDigests[list.id] == nil else { return false }
-                            if previousBuild.listDomainCounts.isEmpty, previousBuild.dnsDomainCount > 0 {
-                                return records[list.id]?.wasEnabledLegacyDNSList == true
-                            }
-                            return previousBuild.listDomainCounts[list.id] != nil
-                        }
-                        if !missing.isEmpty {
-                            lastBuildError = "Keeping the current DNS blocklist while these lists are unavailable: "
-                                + missing.map(\.name).joined(separator: ", ")
-                            continue
-                        }
-                    }
                     let builtFingerprint = BuildInputs.fingerprint(settings: settings, listDigests: output.listDigests)
                     _ = try compiler.publish(output, fingerprint: builtFingerprint)
                     lastBuildError = nil

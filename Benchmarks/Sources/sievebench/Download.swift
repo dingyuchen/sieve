@@ -22,7 +22,9 @@ func download(lists: [FilterListConfig], root: URL, retries: Int) async throws -
                     let error = await updater.download([list], session: session)[list.id] ?? "not attempted"
                     let elapsed = seconds(of: clock.now - began)
                     if error == nil || attempt > retries {
-                        let bytes = (try? FileManager.default.attributesOfItem(atPath: paths.listText(id: list.id).path)[.size] as? Int) ?? 0
+                        let record = DownloadsStore(paths: paths).load()[list.id]
+                        let file = cachedListURL(paths: paths, id: list.id, record: record)
+                        let bytes = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int) ?? 0
                         return DownloadReport.List(id: list.id, seconds: elapsed,
                                                    bytes: error == nil ? bytes : 0, attempts: attempt, error: error)
                     }

@@ -43,6 +43,7 @@ public struct SharedPaths: Sendable {
     public var dnsBlocklist: URL { root.appendingPathComponent("dns.bin") }
 
     public func listText(id: String) -> URL { listsDirectory.appendingPathComponent("\(id).txt") }
+    func listText(id: String, digest: String) -> URL { listText(id: "\(id)-\(digest)") }
     public var downloads: URL { root.appendingPathComponent("downloads.json") }
     public var build: URL { root.appendingPathComponent("build.json") }
 

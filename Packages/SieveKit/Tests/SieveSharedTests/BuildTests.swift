@@ -97,8 +97,9 @@ final class BuildTests: XCTestCase {
         let downloaded = await updater.download([list], using: FakeDownloader(previous: nil, result:
             .downloaded(data, etag: "new", lastModified: "Wed, 21 Oct 2015 07:28:00 GMT")))
         XCTAssertEqual(downloaded, [list.id: nil])
-        XCTAssertEqual(try Data(contentsOf: paths.listText(id: list.id)), data)
         let first = try XCTUnwrap(store.load()[list.id])
+        let cached = paths.listText(id: list.id, digest: Digest.sha256(data))
+        XCTAssertEqual(try Data(contentsOf: cached), data)
         XCTAssertEqual(first.sha256, Digest.sha256(data))
         XCTAssertEqual(first.etag, "new")
         XCTAssertEqual(first.lastModified, "Wed, 21 Oct 2015 07:28:00 GMT")
@@ -114,7 +115,7 @@ final class BuildTests: XCTestCase {
         XCTAssertGreaterThan(failedAttempt, try XCTUnwrap(first.date), "a failure records the attempt")
         failedRecord.lastAttempt = failedAttempt
         XCTAssertEqual(store.load()[list.id], failedRecord, "but not a successful check")
-        XCTAssertEqual(try Data(contentsOf: paths.listText(id: list.id)), data)
+        XCTAssertEqual(try Data(contentsOf: cached), data)
 
         failedRecord.date = .distantPast
         try store.update { $0[list.id] = failedRecord }
@@ -126,7 +127,7 @@ final class BuildTests: XCTestCase {
         XCTAssertEqual(checked.sha256, first.sha256)
         XCTAssertEqual(checked.etag, first.etag)
         XCTAssertNil(checked.lastError)
-        XCTAssertEqual(try Data(contentsOf: paths.listText(id: list.id)), data)
+        XCTAssertEqual(try Data(contentsOf: cached), data)
     }
 
     func testDownloadIsDue() {

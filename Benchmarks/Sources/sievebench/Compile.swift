@@ -9,9 +9,10 @@ func compile(root: URL, iterations: Int, warmup: Int) throws -> CompileReport {
     let paths = SharedPaths(root: root)
     guard !manifest.listIDs.isEmpty else { throw BenchError("no lists in \(root.path); run download first") }
 
+    let records = DownloadsStore(paths: paths).load()
     var fingerprint = SHA256()
     let texts = try manifest.listIDs.sorted().map { id in
-        let data = try Data(contentsOf: paths.listText(id: id))
+        let data = try Data(contentsOf: cachedListURL(paths: paths, id: id, record: records[id]))
         fingerprint.update(data: Data("\(id)\u{0}\(data.count)\u{0}".utf8))
         fingerprint.update(data: data)
         return String(decoding: data, as: UTF8.self)
@@ -39,4 +40,14 @@ func compile(root: URL, iterations: Int, warmup: Int) throws -> CompileReport {
         dnsDomains: dnsDomains,
         dnsBytes: dnsBytes
     )
+}
+
+
+// Base revisions can still download into the unversioned cache layout.
+func cachedListURL(paths: SharedPaths, id: String, record: DownloadRecord?) -> URL {
+    if let digest = record?.sha256 {
+        let versioned = paths.listText(id: "\(id)-\(digest)")
+        if FileManager.default.fileExists(atPath: versioned.path) { return versioned }
+    }
+    return paths.listText(id: id)
 }
