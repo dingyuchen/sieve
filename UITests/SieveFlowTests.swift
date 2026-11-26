@@ -128,22 +128,30 @@ final class SieveFlowTests: XCTestCase {
 
     func test05_DNSAndUpdate() throws {
         let app = sieve.app
+        app.launchArguments += ["--test-manual-filter-update"]
         app.launch()
         waitFor(app.navigationBars["Sieve"])
-        sieve.waitForUpdateToFinish(self)
         sieve.tab("Filters")
 
-        let base = waitFor(app.switches["filter-list-adguard-dns"])
-        waitUntil(timeout: 120, "AdGuard DNS filter should have a successful startup or cached check") {
-            sieve.lastSuccessfulCheck(for: base) != nil
+        let check = app.descendants(matching: .any)["filter-list-check-adguard-dns"]
+        func updateFilters() {
+            sieve.tab("Protection")
+            waitFor(app.navigationBars["Sieve"]).buttons["Update filters"].tap()
+            sieve.tab("Filters")
         }
-        let previousCheck = try XCTUnwrap(sieve.lastSuccessfulCheck(for: base))
-        sieve.tab("Protection")
-        waitFor(app.navigationBars["Sieve"]).buttons["Update filters"].tap()
 
-        sieve.tab("Filters")
+        // An independent run on a fresh simulator needs a manual check to establish a baseline.
+        if sieve.lastSuccessfulCheck(for: check) == nil {
+            updateFilters()
+            waitUntil(timeout: 300, "The first manual check should establish a download timestamp") {
+                sieve.lastSuccessfulCheck(for: check) != nil
+            }
+            sieve.waitForUpdateToFinish(self)
+        }
+        let previousCheck = try XCTUnwrap(sieve.lastSuccessfulCheck(for: check))
+        updateFilters()
         waitUntil(timeout: 300, "Manual update should advance the AdGuard DNS filter check timestamp") {
-            guard let latestCheck = sieve.lastSuccessfulCheck(for: base) else { return false }
+            guard let latestCheck = sieve.lastSuccessfulCheck(for: check) else { return false }
             return latestCheck > previousCheck
         }
         sieve.waitForUpdateToFinish(self)

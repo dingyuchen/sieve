@@ -124,13 +124,25 @@ private struct FilterListRow: View {
                     Text("Updated \(date.formatted(.relative(presentation: .named)))")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .accessibilityLabel("Updated \(date.ISO8601Format(.init(includingFractionalSeconds: true)))")
                 } else {
                     Text(list.url.host() ?? list.url.absoluteString).font(.caption).foregroundStyle(.secondary)
                 }
             }
         }
         .accessibilityIdentifier("filter-list-\(list.id)")
+        #if DEBUG
+        .overlay(alignment: .topLeading) {
+            if SieveApp.testsManualFilterUpdate, let date = download?.date {
+                Color.clear
+                    .frame(width: 1, height: 1)
+                    .accessibilityRepresentation {
+                        Text("Last successful check")
+                            .accessibilityValue(date.ISO8601Format(.init(includingFractionalSeconds: true)))
+                            .accessibilityIdentifier("filter-list-check-\(list.id)")
+                    }
+            }
+        }
+        #endif
     }
 }
 
