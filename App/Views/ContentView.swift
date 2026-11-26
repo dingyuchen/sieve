@@ -1,3 +1,4 @@
+import SieveShared
 import SwiftUI
 
 struct ContentView: View {
@@ -16,21 +17,37 @@ struct ContentView: View {
     }
 }
 
-/// Shows progress / errors from the update flow at the bottom of a screen.
+/// Shows sync progress at the bottom of a screen.
 struct UpdateStatusBar: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
-        if let progress = model.progress {
+        let progress = model.progress
+        if progress.phase != .idle {
             HStack(spacing: 10) {
-                ProgressView()
-                Text(progress).font(.footnote)
+                if progress.total > 0 {
+                    ProgressView(value: Double(progress.completed), total: Double(progress.total))
+                } else {
+                    ProgressView()
+                }
+                Text(message(for: progress)).font(.footnote)
             }
             .padding(.vertical, 10)
             .padding(.horizontal, 16)
             .background(.thinMaterial, in: Capsule())
             .padding(.bottom, 8)
             .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+
+    private func message(for progress: SyncEngine.Progress) -> String {
+        switch progress.phase {
+        case .idle: return ""
+        case .downloading: return "Downloading filter lists…"
+        case .building: return "Converting rules…"
+        case .reloading:
+            let current = min(progress.completed + 1, progress.total)
+            return "Updating Safari (\(current)/\(progress.total))…"
         }
     }
 }

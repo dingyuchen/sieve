@@ -41,10 +41,13 @@ public struct DarwinNotification: Sendable {
     }
 }
 
-/// Counters written by the packet tunnel and read by the app.
+/// The packet tunnel alone updates cumulative DNS totals. The app resets its
+/// displayed counts by saving the current totals to separate baseline keys.
 public enum DNSStats {
     private static let queriesKey = "dns.queries"
     private static let blockedKey = "dns.blocked"
+    private static let queriesBaselineKey = "dns.queries.baseline"
+    private static let blockedBaselineKey = "dns.blocked.baseline"
 
     public static func add(queries: Int, blocked: Int, defaults: UserDefaults = AppGroup.userDefaults) {
         defaults.set(defaults.integer(forKey: queriesKey) + queries, forKey: queriesKey)
@@ -52,11 +55,21 @@ public enum DNSStats {
     }
 
     public static func read(defaults: UserDefaults = AppGroup.userDefaults) -> (queries: Int, blocked: Int) {
-        (defaults.integer(forKey: queriesKey), defaults.integer(forKey: blockedKey))
+        let queries = defaults.integer(forKey: queriesKey)
+        let blocked = defaults.integer(forKey: blockedKey)
+        let queriesBaseline = defaults.integer(forKey: queriesBaselineKey)
+        let blockedBaseline = defaults.integer(forKey: blockedBaselineKey)
+
+        // A total below its baseline can occur after stored totals are cleared.
+        // Show the current total for that counter in this case.
+        return (
+            queries: max(0, queries >= queriesBaseline ? queries - queriesBaseline : queries),
+            blocked: max(0, blocked >= blockedBaseline ? blocked - blockedBaseline : blocked)
+        )
     }
 
     public static func reset(defaults: UserDefaults = AppGroup.userDefaults) {
-        defaults.removeObject(forKey: queriesKey)
-        defaults.removeObject(forKey: blockedKey)
+        defaults.set(defaults.integer(forKey: queriesKey), forKey: queriesBaselineKey)
+        defaults.set(defaults.integer(forKey: blockedKey), forKey: blockedBaselineKey)
     }
 }

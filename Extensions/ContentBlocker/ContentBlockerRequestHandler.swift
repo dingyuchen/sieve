@@ -14,7 +14,7 @@ final class ContentBlockerRequestHandler: NSObject, NSExtensionRequestHandling {
         // Safari keeps the rules it has.
         let settings: SieveSettings
         do {
-            settings = try SettingsStore(paths: paths).loadStrict()
+            settings = try SettingsStore(paths: paths).load()
         } catch {
             NSLog("Sieve: can't read settings for \(shard.rawValue): \(error)")
             context.cancelRequest(withError: error)
@@ -27,9 +27,9 @@ final class ContentBlockerRequestHandler: NSObject, NSExtensionRequestHandling {
         Self.removeOldMergedFiles(for: shard)
         let output = FileManager.default.temporaryDirectory
             .appendingPathComponent("\(shard.rawValue)-merged-\(UUID().uuidString).json")
-        let url: URL
+        let merged: ContentBlockerMerger.Merged
         do {
-            url = try ContentBlockerMerger.merge(base: paths.shard(shard), allowlist: settings.allowlist, output: output)
+            merged = try ContentBlockerMerger.merge(base: paths.shard(shard), allowlist: settings.allowlist, output: output)
         } catch {
             // Fail the request rather than hand Safari a stand-in: a "successful" reload of an
             // empty blocker would leave the user unprotected and be recorded as loaded.
@@ -38,8 +38,17 @@ final class ContentBlockerRequestHandler: NSObject, NSExtensionRequestHandling {
             return
         }
 
+        do {
+            // The hash of the bytes merged, not a second read: the app can publish a new shard
+            // while serving a reload the popup asked for.
+            try ServedStore(paths: paths).recordServe(
+                shard, shardHash: merged.shardHash, allowlistDigest: Digest.allowlist(settings.allowlist)
+            )
+        } catch {
+            NSLog("Sieve: recording serve for \(shard.rawValue) failed: \(error)")
+        }
         let item = NSExtensionItem()
-        item.attachments = [NSItemProvider(contentsOf: url)].compactMap { $0 }
+        item.attachments = [NSItemProvider(contentsOf: merged.url)].compactMap { $0 }
         context.completeRequest(returningItems: [item], completionHandler: nil)
     }
 

@@ -1,23 +1,10 @@
 import FilterKit
-import SafariServices
 import SieveShared
 import SwiftUI
-import UIKit
 
 struct ProtectionView: View {
     @EnvironmentObject private var model: AppModel
-    @State private var safariSettingsRequest: UUID?
-    @State private var showsSafariSettingsInstructions = false
-    /// Set when the instructions are shown because the request budget is spent.
-    @State private var directLinkAvailableAt: Date?
-    /// Shared by both buttons, and kept across launches: see `SafariSettingsRequestBudget`.
-    @State private var settingsRequestBudget = SafariSettingsRequestBudget.load()
-    /// Redraws the buttons once the budget frees up again.
-    @State private var settingsBudgetRefresh = 0
-    /// The button whose request is on its way to Settings during this visit.
-    @State private var settingsHandoffTarget: SafariSettingsTarget?
-    /// The button whose request handed off to Settings during the previous visit.
-    @State private var settingsReturnTarget: SafariSettingsTarget?
+    @StateObject private var safariSettingsLauncher = SafariSettingsLauncher()
 
     var body: some View {
         NavigationStack {
@@ -26,70 +13,70 @@ struct ProtectionView: View {
                 advancedSection
                 DNSSection(tunnel: model.tunnel)
                 rulesSection
-                if let error = model.lastError {
-                    Section {
-                        Label(error, systemImage: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                            .font(.footnote)
-                    }
-                }
+                statusSection
             }
             .navigationTitle("Sieve")
-            .refreshable { await model.updateFilters(download: true) }
+            .refreshable { await model.sync(forceDownload: true) }
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
                     Button {
-                        Task { await model.updateFilters(download: true) }
+                        Task { await model.sync(forceDownload: true) }
                     } label: {
                         Label("Update filters", systemImage: "arrow.clockwise")
                     }
-                    .disabled(model.isUpdating)
                 }
             }
             .safeAreaInset(edge: .bottom) { UpdateStatusBar() }
             .animation(.default, value: model.progress)
         }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
-            // Once Sieve leaves the foreground, a late completion belongs to the previous visit.
-            safariSettingsRequest = nil
-            showsSafariSettingsInstructions = false
-            settingsReturnTarget = settingsHandoffTarget
-            settingsHandoffTarget = nil
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
-            var budget = settingsRequestBudget
-            budget.prune()
-            if budget != settingsRequestBudget {
-                settingsRequestBudget = budget
-                budget.save()
-            }
-            settingsBudgetRefresh += 1
-        }
-        .task(id: settingsBudgetRefresh) {
-            guard let available = settingsRequestBudget.nextAvailable() else { return }
-            try? await Task.sleep(for: .seconds(max(0, available.timeIntervalSinceNow) + 0.5))
-            guard !Task.isCancelled else { return }
-            settingsBudgetRefresh += 1
-        }
-        .task(id: safariSettingsRequest) {
-            guard let request = safariSettingsRequest else { return }
-            // SafariServices can leave the completion handler pending indefinitely.
-            try? await Task.sleep(for: .seconds(3))
-            guard !Task.isCancelled else { return }
-            finishOpeningSafariSettings(request, opened: false)
-        }
-        .alert("Safari Extension Settings", isPresented: $showsSafariSettingsInstructions) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            if let available = directLinkAvailableAt {
-                Text("iOS limits how often apps can open Safari’s extension settings. Open \(Self.manualPath) to manage Sieve’s extensions, or use the button again after \(available.formatted(date: .omitted, time: .standard)).")
-            } else {
-                Text("Open \(Self.manualPath) to manage Sieve’s extensions.")
+        .safariSettingsLauncher(safariSettingsLauncher)
+    }
+
+    // MARK: Sections
+
+    @ViewBuilder
+    private var statusSection: some View {
+        let failedShards = BlockerShard.allCases.filter { model.safari[$0]?.lastError != nil }
+        let rejectedShards = BlockerShard.allCases.filter { model.safari[$0]?.rejected != nil }
+        if model.settingsIssue != nil || model.buildError != nil || !failedShards.isEmpty || !rejectedShards.isEmpty {
+            Section {
+                if let issue = model.settingsIssue {
+                    statusLabel(settingsMessage(for: issue))
+                }
+                if let error = model.buildError {
+                    statusLabel("Conversion failed: \(error)")
+                }
+                ForEach(rejectedShards, id: \.self) { shard in
+                    if let rejection = model.safari[shard]?.rejected {
+                        statusLabel("Safari rejected the new \(shard.displayName) rules and kept the previous ones: \(rejection)")
+                    }
+                }
+                if !failedShards.isEmpty {
+                    statusLabel("Safari could not load: \(failedShards.map(\.displayName).joined(separator: ", "))")
+                }
             }
         }
     }
 
-    // MARK: Sections
+    private func statusLabel(_ message: String) -> some View {
+        Label(message, systemImage: "exclamationmark.triangle.fill")
+            .foregroundStyle(.orange)
+            .font(.footnote)
+    }
+
+    private func settingsMessage(for issue: AppModel.SettingsIssue) -> String {
+        switch issue {
+        case .unreadable:
+            return "Can't read Sieve's settings right now. Unlock your device and reopen Sieve."
+        case .damagedReset(let keptAs):
+            let message = "Your settings were damaged and have been reset."
+            return message + (keptAs.map { " A copy was kept as \($0)." } ?? "")
+        case .damagedNotKept(let error):
+            return "Your settings are damaged and couldn't be backed up: \(error)"
+        case .saveFailed(let error):
+            return "Couldn't save settings: \(error)"
+        }
+    }
 
     private var safariSection: some View {
         Section {
@@ -111,10 +98,12 @@ struct ProtectionView: View {
                 }
             }
             if model.enabledBlockerCount < BlockerShard.allCases.count {
-                openSafariExtensionsButton(target: .contentBlockers, identifiers: BlockerShard.allCases
-                    .filter { model.blockerEnabled[$0] != true }
-                    .map(AppGroup.contentBlockerIdentifier))
-                safariSettingsNote(for: .contentBlockers)
+                SafariSettingsButton(
+                    target: .contentBlockers,
+                    identifiers: BlockerShard.allCases
+                        .filter { model.blockerEnabled[$0] != true }
+                        .map(AppGroup.contentBlockerIdentifier)
+                )
             }
         } footer: {
             if model.enabledBlockerCount < BlockerShard.allCases.count {
@@ -129,15 +118,13 @@ struct ProtectionView: View {
                 StatusIcon(active: true, symbol: "wand.and.stars")
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Advanced protection").font(.headline)
-                    Text("\(model.settings.lastConversion?.advancedRuleCount ?? 0) scriptlet & cosmetic rules")
+                    Text("\(model.build?.advancedRuleCount ?? 0) scriptlet & cosmetic rules")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
             }
             if !model.advancedProtectionConfigured {
-                openSafariExtensionsButton(target: .advanced, identifiers: [AppGroup.webExtensionIdentifier])
-                    .accessibilityIdentifier("advanced-safari-extension-settings")
-                safariSettingsNote(for: .advanced)
+                SafariSettingsButton(target: .advanced, identifiers: [AppGroup.webExtensionIdentifier])
             }
         } footer: {
             if model.advancedProtectionConfigured {
@@ -155,96 +142,21 @@ struct ProtectionView: View {
 
     private var rulesSection: some View {
         Section("Rules") {
-            if let summary = model.settings.lastConversion {
+            if let build = model.build {
                 ForEach(BlockerShard.allCases, id: \.self) { shard in
-                    LabeledContent(shard.displayName, value: (summary.ruleCounts[shard.rawValue] ?? 0).formatted())
+                    LabeledContent(shard.displayName, value: (build.ruleCounts[shard.rawValue] ?? 0).formatted())
                 }
-                LabeledContent("DNS domains", value: summary.dnsDomainCount.formatted())
-                LabeledContent("Unsupported (skipped)", value: summary.unsupportedCount.formatted())
-                LabeledContent("Last updated", value: summary.date.formatted(date: .abbreviated, time: .shortened))
+                LabeledContent("DNS domains", value: build.dnsDomainCount.formatted())
+                LabeledContent("Unsupported (skipped)", value: build.unsupportedCount.formatted())
+                if build.truncatedCount > 0 {
+                    LabeledContent("Over Safari's limit (skipped)", value: build.truncatedCount.formatted())
+                }
+                LabeledContent("Last updated", value: build.date.formatted(date: .abbreviated, time: .shortened))
             } else {
                 Text("Filters have not been downloaded yet.").foregroundStyle(.secondary)
             }
         }
     }
-
-    private static var manualPath: String {
-        if #available(iOS 18, *) { return "Settings → Apps → Safari → Extensions" }
-        return "Settings → Safari → Extensions"
-    }
-
-    private func openSafariExtensionsButton(target: SafariSettingsTarget, identifiers: [String]) -> some View {
-        Button {
-            openSafariSettings(target: target, identifiers: identifiers)
-        } label: {
-            if #available(iOS 26.2, *) {
-                Label("Open Safari Extension Settings", systemImage: "gear")
-            } else {
-                Label("How to Open Safari Extension Settings", systemImage: "gear")
-            }
-        }
-        .disabled(safariSettingsRequest != nil)
-    }
-
-    /// Under a settings button: when the direct link is available again once the budget is
-    /// spent, or after returning from Settings, that another tap is possible. Sieve can't tell
-    /// which page Settings showed, so the person decides whether to tap again.
-    @ViewBuilder
-    private func safariSettingsNote(for target: SafariSettingsTarget) -> some View {
-        if #available(iOS 26.2, *), let available = settingsRequestBudget.nextAvailable() {
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                let seconds = max(1, Int(available.timeIntervalSince(context.date).rounded(.up)))
-                Text("iOS limits how often Sieve can open these settings. The button opens them directly again in \(seconds) s. Until then, go to \(Self.manualPath).")
-            }
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-            .accessibilityIdentifier("safari-settings-limit-note")
-        } else if settingsReturnTarget == target, safariSettingsRequest == nil {
-            Text("If Settings didn’t show Sieve’s extensions, tap the button again.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .accessibilityIdentifier("safari-settings-retry-hint")
-        }
-    }
-
-    private func openSafariSettings(target: SafariSettingsTarget, identifiers: [String]) {
-        guard UIApplication.shared.applicationState == .active, safariSettingsRequest == nil else { return }
-        directLinkAvailableAt = nil
-        guard #available(iOS 26.2, *) else {
-            showsSafariSettingsInstructions = true
-            return
-        }
-        // Count the request before sending it: iOS counts it whatever the outcome.
-        var budget = settingsRequestBudget
-        guard budget.spend() else {
-            directLinkAvailableAt = budget.nextAvailable()
-            showsSafariSettingsInstructions = true
-            return
-        }
-        budget.save()
-        settingsRequestBudget = budget
-        settingsBudgetRefresh += 1
-        settingsReturnTarget = nil
-        settingsHandoffTarget = target
-        let request = UUID()
-        safariSettingsRequest = request
-        SFSafariSettings.openExtensionsSettings(forIdentifiers: identifiers) { error in
-            finishOpeningSafariSettings(request, opened: error == nil)
-        }
-    }
-
-    private func finishOpeningSafariSettings(_ request: UUID, opened: Bool) {
-        guard safariSettingsRequest == request else { return }
-        safariSettingsRequest = nil
-        if !opened {
-            settingsHandoffTarget = nil
-            if UIApplication.shared.applicationState == .active { showsSafariSettingsInstructions = true }
-        }
-    }
-}
-
-private enum SafariSettingsTarget {
-    case contentBlockers, advanced
 }
 
 private struct StatusIcon: View {

@@ -13,11 +13,11 @@ struct SieveApp: App {
         WindowGroup {
             ContentView()
                 .environmentObject(model)
-                .task { await model.recover() }
+                .task { await model.becameActive() }
         }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
-            case .active: Task { await model.recover() }
+            case .active: Task { await model.becameActive() }
             case .background: Self.scheduleRefresh()
             default: break
             }
@@ -26,7 +26,7 @@ struct SieveApp: App {
         // lists straight from their publishers and converts them on device.
         .backgroundTask(.appRefresh(Self.refreshTaskIdentifier)) {
             Self.scheduleRefresh()
-            await model.updateFilters(download: true)
+            await model.sync(forceDownload: true)
         }
     }
 
