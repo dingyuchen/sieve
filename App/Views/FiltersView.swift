@@ -70,7 +70,8 @@ struct FiltersView: View {
             FilterListRow(
                 list: binding(for: list),
                 domainCount: model.build?.listDomainCounts[list.id],
-                download: model.downloads[list.id]
+                // A record fetched from another URL (before a catalog change) says nothing about this list.
+                download: model.downloads[list.id].flatMap { $0.sourceURL == list.url ? $0 : nil }
             )
             .deleteDisabled(!list.isCustom)
         }
