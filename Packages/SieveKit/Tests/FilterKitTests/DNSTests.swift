@@ -63,6 +63,18 @@ final class DNSBlocklistTests: XCTestCase {
         XCTAssertEqual(builder.skipped, 2)
     }
 
+    func testIndexedBlocklistPreservesSuffixAndExceptionMatching() throws {
+        var builder = DNSBlocklistBuilder()
+        for index in 0..<17_000 { builder.block("host\(index).example.com") }
+        builder.allow("safe.host123.example.com")
+        let list = try DNSBlocklist(data: builder.build())
+        XCTAssertEqual(list.blockedCount, 17_000)
+        XCTAssertTrue(list.isBlocked("host0.example.com"))
+        XCTAssertTrue(list.isBlocked("a.HOST16999.example.com."))
+        XCTAssertFalse(list.isBlocked("host17000.example.com"))
+        XCTAssertFalse(list.isBlocked("a.safe.host123.example.com"))
+    }
+
     func testRejectsCorruptData() {
         XCTAssertThrowsError(try DNSBlocklist(data: Data("nope".utf8)))
         var data = DNSBlocklistBuilder().build()
@@ -236,8 +248,110 @@ private final class FakeDNS: DNSTransport {
     private(set) var query: Data?
     private(set) var completion: ((Data?, Error?) -> Void)?
 
+    func reset() {
+        query = nil
+        completion = nil
+    }
+
     func send(_ query: Data, completion: @escaping (Data?, Error?) -> Void) {
         self.query = query
         self.completion = completion
+    }
+}
+
+extension DNSPacketTests {
+    func testHandlerMatchesWireReference() throws {
+        var builder = DNSBlocklistBuilder()
+        builder.block("example.com")
+        builder.block("a._service")
+        builder.block("com")
+        builder.allow("except.example.com")
+        let blocklist = try DNSBlocklist(data: builder.build())
+        // The public set is case-sensitive and retains trailing dots.
+        let allowlist: Set<String> = ["allowed.example.com", "UPPER.example.com", "dot.example.com.", ""]
+        let queue = DispatchQueue(label: "dns-wire-reference")
+        let transport = FakeDNS()
+        var failedName: String?
+        let handler = DNSPacketHandler(queue: queue, blocklist: blocklist, allowlist: allowlist,
+                                       transport: transport) { name, _ in failedName = name }
+
+        let names: [[[UInt8]]] = [
+            ["AdS", "ExAmPlE", "CoM"], ["x", "allowed", "example", "com"],
+            ["upper", "example", "com"], ["dot", "example", "com"],
+            ["x", "EXCEPT", "EXAMPLE", "COM"], ["a", "_Service"],
+            ["a.example.com."], ["  example.com  "], ["a..com"], ["."],
+            ["unblocked", "org"], [], Array(repeating: "a", count: 129),
+        ].map { $0.map { Array($0.utf8) } }
+        // Exhaust the possible byte values in a label, including whitespace and non-ASCII.
+        let labels = names + (0...255).map { [[UInt8($0)], Array("com".utf8)] }
+        let upstream = Data((0..<17).map(UInt8.init))
+        queue.sync {
+            for (index, name) in labels.enumerated() {
+                let type: UInt16 = [1, 28, 65][index % 3]
+                var payload: [UInt8] = [0x12, 0x34, UInt8(index % 128), 0x70, 0, 2, 0, 0, 0, 0, 0, 1]
+                for label in name {
+                    payload.append(UInt8(label.count))
+                    payload.append(contentsOf: label)
+                }
+                payload += [0, 0, UInt8(type), 0, 3, 1, 2, 3]  // trailing data
+                let ipv6 = index % 2 == 0
+                var packet = handlerPacket()
+                packet.payload = payload
+                if ipv6 {
+                    packet.family = .ipv6
+                    packet.source = [0xfd] + [UInt8](repeating: 0, count: 14) + [1]
+                    packet.destination = [0xfd] + [UInt8](repeating: 0, count: 14) + [2]
+                }
+
+                var bytes = packet.serialize()
+                if !ipv6 && index % 4 == 1 {
+                    bytes[0] = 0x46
+                    bytes.insert(contentsOf: [1, 2, 3, 4], at: 20)  // IPv4 options
+                }
+                var malformed = bytes
+                malformed[(ipv6 ? 48 : ((Int(bytes[0]) & 15) * 4 + 8)) + 12] = 0xc0
+                let upstreamResponse: Data? = index % 2 == 0 ? upstream : Data([1, 2, 3])
+                for candidate in [bytes, malformed, Array(bytes.dropLast())] {
+                    transport.reset()
+                    failedName = nil
+                    let expectedOutcome: DNSPacketHandler.Outcome
+                    var expectedReply: Data?
+                    var expectedPayload: Data?
+                    var expectedFailedName: String?
+                    if let parsed = UDPPacket(candidate), let query = DNSQuery(parsed.payload) {
+                        let allowed = Domain.suffixes(of: query.name).contains { allowlist.contains(String($0)) }
+                        let blocked = !allowed && blocklist.isBlocked(query.name)
+                        expectedOutcome = blocked ? .blocked : .forwarded
+                        let response: [UInt8]
+                        if blocked {
+                            response = query.blockedResponse(original: parsed.payload)
+                        } else {
+                            expectedPayload = Data(parsed.payload)
+                            if let upstreamResponse, upstreamResponse.count >= 12 {
+                                response = Array(upstreamResponse)
+                            } else {
+                                expectedFailedName = query.name
+                                response = query.serverFailure(original: parsed.payload)
+                            }
+                        }
+                        expectedReply = Data(parsed.reply(with: response).serialize())
+                    } else {
+                        expectedOutcome = .ignored
+                    }
+
+                    var actualReply: Data?
+                    let input = Data([0xff] + candidate).dropFirst()
+                    let actualOutcome = handler.handle(input) { response, family in
+                        XCTAssertEqual(family, packet.family)
+                        actualReply = response
+                    }
+                    transport.completion?(upstreamResponse, nil)
+                    XCTAssertEqual(actualOutcome, expectedOutcome, "case \(index)")
+                    XCTAssertEqual(transport.query, expectedPayload, "case \(index)")
+                    XCTAssertEqual(actualReply, expectedReply, "case \(index)")
+                    XCTAssertEqual(failedName, expectedFailedName, "case \(index)")
+                }
+            }
+        }
     }
 }

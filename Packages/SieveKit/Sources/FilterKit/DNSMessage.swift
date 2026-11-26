@@ -79,3 +79,96 @@ public struct DNSQuery: Equatable, Sendable {
         return out
     }
 }
+
+/// The first question's wire layout, relative to the start of the packet.
+struct DNSWireQuestion {
+    let start: Int
+    let end: Int
+    let flags: UInt16
+    let type: UInt16
+    let nameLength: Int?
+    let labelCount: Int
+    // Scratch storage holds the dotted name followed by one byte offset per label.
+    static let nameCapacity = 256
+    static let labelCapacity = nameCapacity / 2
+    static let scratchCapacity = nameCapacity + labelCapacity
+
+    /// Decodes ordinary names into caller-provided storage. Unusual ASCII names use
+    /// DNSQuery's string operations to preserve normalization and suffix behavior.
+    init?(_ packet: UnsafeRawBufferPointer, payload: Range<Int>, scratch: UnsafeMutableBufferPointer<UInt8>) {
+        start = payload.lowerBound
+        guard payload.count >= 12 else { return nil }
+        flags = packet.uint16BE(at: start + 2)
+        guard flags & 0x8000 == 0, packet.uint16BE(at: start + 4) != 0 else { return nil }
+
+        var cursor = start + 12
+        let wire = packet.baseAddress!
+        let name = scratch.baseAddress!
+        let offsets = name.advanced(by: Self.nameCapacity)
+        var length = 0
+        var labels = 0
+        var ordinary = true
+        while cursor < payload.upperBound {
+            let labelLength = Int(packet[cursor])
+            cursor += 1
+            if labelLength == 0 {
+                guard cursor + 4 <= payload.upperBound else { return nil }
+                end = cursor + 4
+                type = packet.uint16BE(at: cursor)
+                nameLength = ordinary && length > 0 ? length : nil
+                labelCount = labels
+                return
+            }
+            let labelEnd = cursor + labelLength
+            guard labelLength < 64, labelEnd <= payload.upperBound else { return nil }
+            if ordinary, length + labelLength + (labels == 0 ? 0 : 1) <= Self.nameCapacity {
+                if labels != 0 {
+                    name[length] = 46
+                    length += 1
+                }
+                offsets[labels] = UInt8(length)
+                labels += 1
+                while cursor < labelEnd {
+                    let byte = wire.load(fromByteOffset: cursor, as: UInt8.self)
+                    guard byte < 128 else { return nil }
+                    let lower = (65...90).contains(byte) ? byte + 32 : byte
+                    switch lower {
+                    case 97...122, 48...57, 45, 95:
+                        name[length] = lower
+                    default:
+                        ordinary = false
+                    }
+                    length += 1
+                    cursor += 1
+                }
+            } else {
+                ordinary = false
+                while cursor < labelEnd {
+                    guard packet[cursor] < 128 else { return nil }
+                    cursor += 1
+                }
+            }
+        }
+        return nil
+    }
+
+    func reply(to bytes: UnsafeRawBufferPointer, packet: UDPWirePacket, blocked: Bool) -> Data {
+        let answerLength = blocked ? (type == DNSQuery.typeA ? 4 : type == DNSQuery.typeAAAA ? 16 : 0) : 0
+        let questionEnd = end - start
+        let count = questionEnd + (answerLength == 0 ? 0 : 12 + answerLength)
+        return packet.reply(to: bytes, payloadCount: count) { out in
+            out.copy(from: bytes, at: start, to: 0, count: 2)
+            out.putBE(0x8080 | (flags & 0x7900) | (blocked ? 0 : 2), at: 2)
+            out[5] = 1
+            out.copy(from: bytes, at: start + 12, to: 12, count: questionEnd - 12)
+            if answerLength > 0 {
+                out[7] = 1
+                out.putBE(0xc00c, at: questionEnd)
+                out.putBE(type, at: questionEnd + 2)
+                out[questionEnd + 5] = 1
+                out.putBE(300, at: questionEnd + 8)
+                out[questionEnd + 11] = UInt8(answerLength)
+            }
+        }
+    }
+}

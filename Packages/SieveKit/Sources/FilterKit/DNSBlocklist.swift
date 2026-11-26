@@ -4,7 +4,7 @@ import Foundation
 ///
 /// Network extensions are limited to ~50 MB of memory, so domains are stored as
 /// sorted 64-bit FNV-1a hashes (8 bytes each: 1M domains ≈ 8 MB) and the file is
-/// memory-mapped. Lookups binary-search each suffix of the queried name.
+/// memory-mapped. Lookups use a prefix index on large lists and binary-search each suffix.
 ///
 /// Layout (little endian):
 ///   "SVDN" | u32 version | u32 blockedCount | u32 allowedCount | u64[blocked] | u64[allowed]
@@ -15,7 +15,10 @@ public struct DNSBlocklist: Sendable {
     public static let version: UInt32 = 2
     static let headerSize = 16
 
+    private static let bucketBits = 12
+    private static let bucketCount = 1 << bucketBits
     private let data: Data
+    private let blockedBuckets: [Int]
     public let blockedCount: Int
     public let allowedCount: Int
 
@@ -28,6 +31,29 @@ public struct DNSBlocklist: Sendable {
         allowedCount = Int(data.readUInt32LE(at: 12))
         guard data.count == Self.headerSize + 8 * (blockedCount + allowedCount) else { throw LoadError.truncated }
         self.data = data
+        // Bound the binary search to a bucket for large, sorted lists.
+        if blockedCount >= 4 * Self.bucketCount {
+            let count = blockedCount
+            blockedBuckets = data.withUnsafeBytes { bytes in
+                var bounds = [Int](repeating: count, count: Self.bucketCount + 1)
+                var bucket = 0
+                var previous: UInt64 = 0
+                for index in 0..<count {
+                    let hash = Self.hash(at: index, offset: Self.headerSize, in: bytes)
+                    // Older loaders accept out-of-order data. Keep their search for it.
+                    guard hash >= previous else { return [] }
+                    previous = hash
+                    let prefix = Self.bucket(for: hash)
+                    while bucket <= prefix {
+                        bounds[bucket] = index
+                        bucket += 1
+                    }
+                }
+                return bounds
+            }
+        } else {
+            blockedBuckets = []
+        }
     }
 
     public init(contentsOf url: URL) throws {
@@ -41,19 +67,51 @@ public struct DNSBlocklist: Sendable {
         let host = Domain.normalize(name)
         guard !host.isEmpty else { return false }
         let hashes = Domain.suffixes(of: host).map { fnv1a64($0.utf8) }
-        if hashes.contains(where: { contains($0, offset: Self.headerSize + 8 * blockedCount, count: allowedCount) }) {
-            return false
-        }
-        return hashes.contains(where: { contains($0, offset: Self.headerSize, count: blockedCount) })
+        return hashes.withUnsafeBufferPointer { isBlocked(hashes: $0) }
     }
 
-    private func contains(_ hash: UInt64, offset: Int, count: Int) -> Bool {
-        var lo = 0, hi = count - 1
-        while lo <= hi {
-            let mid = (lo + hi) / 2
-            let value = data.readUInt64LE(at: offset + mid * 8)
+    func isBlocked(hashes: UnsafeBufferPointer<UInt64>) -> Bool {
+        data.withUnsafeBytes { bytes in
+            if allowedCount > 0 {
+                let offset = Self.headerSize + 8 * blockedCount
+                for hash in hashes where Self.contains(hash, offset: offset, in: bytes, low: 0, high: allowedCount) {
+                    return false
+                }
+            }
+            return blockedBuckets.withUnsafeBufferPointer { buckets in
+                for hash in hashes {
+                    let bucket = Self.bucket(for: hash)
+                    let low = buckets.isEmpty ? 0 : buckets[bucket]
+                    let high = buckets.isEmpty ? blockedCount : buckets[bucket + 1]
+                    if Self.contains(hash, offset: Self.headerSize, in: bytes, low: low, high: high) {
+                        return true
+                    }
+                }
+                return false
+            }
+        }
+    }
+
+    @inline(__always)
+    private static func bucket(for hash: UInt64) -> Int {
+        Int(hash >> (UInt64.bitWidth - bucketBits))
+    }
+
+    @inline(__always)
+    private static func hash(at index: Int, offset: Int, in bytes: UnsafeRawBufferPointer) -> UInt64 {
+        UInt64(littleEndian: bytes.loadUnaligned(fromByteOffset: offset + index * 8, as: UInt64.self))
+    }
+
+    @inline(__always)
+    private static func contains(_ hash: UInt64, offset: Int, in bytes: UnsafeRawBufferPointer,
+                                 low: Int, high: Int) -> Bool {
+        var low = low
+        var high = high - 1
+        while low <= high {
+            let mid = (low + high) / 2
+            let value = Self.hash(at: mid, offset: offset, in: bytes)
             if value == hash { return true }
-            if value < hash { lo = mid + 1 } else { hi = mid - 1 }
+            if value < hash { low = mid + 1 } else { high = mid - 1 }
         }
         return false
     }
@@ -160,10 +218,6 @@ func fnv1a64<S: Sequence>(_ bytes: S) -> UInt64 where S.Element == UInt8 {
 extension Data {
     func readUInt32LE(at offset: Int) -> UInt32 {
         withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self)) }
-    }
-
-    func readUInt64LE(at offset: Int) -> UInt64 {
-        withUnsafeBytes { UInt64(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt64.self)) }
     }
 
     mutating func appendLE<T: FixedWidthInteger>(_ value: T) {

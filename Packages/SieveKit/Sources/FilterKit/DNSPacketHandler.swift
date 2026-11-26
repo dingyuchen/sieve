@@ -10,7 +10,29 @@ public final class DNSPacketHandler {
     public enum Outcome: Equatable { case ignored, blocked, forwarded }
 
     public var blocklist: DNSBlocklist
-    public var allowlist: Set<String>
+    public var allowlist: Set<String> {
+        didSet { allowlistIndex = AllowlistIndex(allowlist) }
+    }
+
+    private struct AllowlistIndex {
+        let hashes: Set<UInt64>
+        let lengths: UInt64
+
+        init(_ domains: Set<String>) {
+            var hashes = Set<UInt64>()
+            var lengths: UInt64 = 0
+            for domain in domains {
+                // Set<String> matches canonically equivalent spellings.
+                let bytes = domain.precomposedStringWithCanonicalMapping.utf8
+                lengths |= 1 << (bytes.count & 63)
+                hashes.insert(fnv1a64(bytes))
+            }
+            self.hashes = hashes
+            self.lengths = lengths
+        }
+    }
+
+    private var allowlistIndex: AllowlistIndex
 
     private let transport: DNSTransport
     private let queue: DispatchQueue
@@ -22,6 +44,7 @@ public final class DNSPacketHandler {
         self.queue = queue
         self.blocklist = blocklist
         self.allowlist = allowlist
+        self.allowlistIndex = AllowlistIndex(allowlist)
         self.transport = transport
         self.upstreamFailed = upstreamFailed
         queue.setSpecific(key: queueKey, value: true)
@@ -35,47 +58,97 @@ public final class DNSPacketHandler {
     @discardableResult
     public func handle(_ data: Data, reply: @escaping (Data, UDPPacket.Family) -> Void) -> Outcome {
         dispatchPrecondition(condition: .onQueue(queue))
-        guard let packet = UDPPacket([UInt8](data)), packet.destinationPort == 53,
-              let query = DNSQuery(packet.payload) else { return .ignored }
+        return data.withUnsafeBytes { bytes in
+            guard let packet = UDPWirePacket(bytes), bytes.uint16BE(at: packet.udpStart + 2) == 53 else {
+                return .ignored
+            }
 
-        func write(_ payload: [UInt8]) {
-            reply(Data(packet.reply(with: payload).serialize()), packet.family)
-        }
-
-        if shouldBlock(query.name) {
-            write(query.blockedResponse(original: packet.payload))
-            return .blocked
-        }
-
-        transport.send(Data(packet.payload)) { [weak self] data, error in
-            guard let self else { return }
-            if DispatchQueue.getSpecific(key: self.queueKey) == true {
-                self.finishForward(data, error: error, packet: packet, query: query, write: write)
-            } else {
-                self.queue.async {
-                    self.finishForward(data, error: error, packet: packet, query: query, write: write)
+            return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: DNSWireQuestion.scratchCapacity) { scratch in
+                guard let question = DNSWireQuestion(bytes, payload: packet.payloadRange, scratch: scratch) else {
+                    return .ignored
                 }
+
+                if blocklist.blockedCount > 0 {
+                    let blocked: Bool
+                    if let length = question.nameLength {
+                        blocked = shouldBlock(scratch, nameLength: length, labelCount: question.labelCount)
+                    } else {
+                        guard let query = DNSQuery(Array(bytes[packet.payloadRange])) else { return .ignored }
+                        blocked = shouldBlock(query.name)
+                    }
+                    if blocked {
+                        reply(question.reply(to: bytes, packet: packet, blocked: true), packet.family)
+                        return .blocked
+                    }
+                }
+
+                let payload = Data(bytes: bytes.baseAddress!.advanced(by: packet.payloadRange.lowerBound),
+                                   count: packet.payloadRange.count)
+                forward(payload, original: data, packet: packet, question: question, reply: reply)
+                return .forwarded
             }
         }
-        return .forwarded
+    }
+
+    private func shouldBlock(_ scratch: UnsafeMutableBufferPointer<UInt8>, nameLength: Int,
+                             labelCount: Int) -> Bool {
+        withUnsafeTemporaryAllocation(of: UInt64.self, capacity: DNSWireQuestion.labelCapacity) { hashes in
+            let name = scratch.baseAddress!
+            let offsets = name.advanced(by: DNSWireQuestion.nameCapacity)
+            for index in 0..<labelCount {
+                let start = Int(offsets[index])
+                let suffix = UnsafeBufferPointer(start: name + start, count: nameLength - start)
+                let hash = fnv1a64(suffix)
+                // The length mask skips most set probes. Confirm hash matches with the original set.
+                if allowlistIndex.lengths & (1 << (suffix.count & 63)) != 0, allowlistIndex.hashes.contains(hash),
+                   allowlist.contains(String(decoding: suffix, as: UTF8.self)) {
+                    return false
+                }
+                hashes[index] = hash
+            }
+            return blocklist.isBlocked(hashes: UnsafeBufferPointer(start: hashes.baseAddress, count: labelCount))
+        }
     }
 
     private func shouldBlock(_ name: String) -> Bool {
-        guard blocklist.blockedCount > 0 else { return false }
         if !allowlist.isEmpty, Domain.suffixes(of: name).contains(where: { allowlist.contains(String($0)) }) {
             return false
         }
         return blocklist.isBlocked(name)
     }
 
-    private func finishForward(_ data: Data?, error: Error?, packet: UDPPacket, query: DNSQuery,
-                               write: ([UInt8]) -> Void) {
-        if let data, data.count >= 12 {
-            write([UInt8](data))
-        } else {
-            upstreamFailed(query.name, error)
-            write(query.serverFailure(original: packet.payload))
+    private func forward(_ payload: Data, original: Data, packet: UDPWirePacket, question: DNSWireQuestion,
+                         reply: @escaping (Data, UDPPacket.Family) -> Void) {
+        transport.send(payload) { [weak self] response, error in
+            guard let self else { return }
+            if DispatchQueue.getSpecific(key: self.queueKey) == true {
+                self.finishForward(response, error: error, original: original, packet: packet,
+                                   question: question, reply: reply)
+            } else {
+                self.queue.async {
+                    self.finishForward(response, error: error, original: original, packet: packet,
+                                       question: question, reply: reply)
+                }
+            }
         }
+    }
+
+    private func finishForward(_ response: Data?, error: Error?, original: Data, packet: UDPWirePacket,
+                               question: DNSWireQuestion, reply: (Data, UDPPacket.Family) -> Void) {
+        let result = original.withUnsafeBytes { bytes in
+            if let response, response.count >= 12 {
+                return response.withUnsafeBytes { payload in
+                    packet.reply(to: bytes, payloadCount: payload.count) { out in
+                        out.copyMemory(from: payload)
+                    }
+                }
+            }
+            // Only failure logging needs the original parser's String representation.
+            let query = DNSQuery(Array(bytes[packet.payloadRange]))!
+            upstreamFailed(query.name, error)
+            return question.reply(to: bytes, packet: packet, blocked: false)
+        }
+        reply(result, packet.family)
     }
 }
 
