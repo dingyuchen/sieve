@@ -231,6 +231,22 @@ struct SafariDriver {
         app.buttons.matching(NSPredicate(format: "label == 'Turn off on this site' OR label == 'Turn protection back on'")).firstMatch
     }
 
+    /// A failed toggle already has a terminal result. Report it as soon as Safari shows it.
+    func waitForPopupConfirmation(_ expected: String, file: StaticString = #filePath,
+                                  line: UInt = #line) -> Bool {
+        let result = app.staticTexts.matching(NSPredicate(
+            format: "label BEGINSWITH %@ OR label BEGINSWITH %@ OR label BEGINSWITH %@",
+            expected, "Saved, but Safari hasn't applied it yet.", "Could not update:"
+        )).firstMatch
+        guard result.waitForExistence(timeout: 300) else {
+            XCTFail("Popup did not confirm: \(expected)", file: file, line: line)
+            return false
+        }
+        let reported = result.label
+        XCTAssertEqual(reported, expected, "Popup did not finish applying the change", file: file, line: line)
+        return reported == expected
+    }
+
     func closePopup() {
         let done = app.buttons["Done"]
         if done.exists { done.tap() }
