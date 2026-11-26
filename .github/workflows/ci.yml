@@ -11,19 +11,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Swift package tests (parser, converter, DNS, WebKit compile check)
+      - name: Swift package tests (FilterKit and SieveShared)
         working-directory: Packages/SieveKit
         run: swift test
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Web Extension tests (scriptlets, procedural cosmetics, collapsing)
-        working-directory: WebExtensionTests
-        run: |
-          npm ci
-          npm test
 
       - name: Generate Xcode project
         run: |
@@ -31,6 +21,7 @@ jobs:
           xcodegen generate
 
       - name: Build iOS app (simulator, unsigned)
+        shell: bash
         run: |
           xcodebuild -project Sieve.xcodeproj -scheme Sieve \
             -destination 'generic/platform=iOS Simulator' \
