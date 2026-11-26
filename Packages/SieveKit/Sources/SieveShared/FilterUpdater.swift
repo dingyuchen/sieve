@@ -19,7 +19,7 @@ public struct URLSessionListDownloader: ListDownloading {
 
     public func fetch(_ list: FilterListConfig, previous: DownloadRecord?) async -> FetchResult {
         var request = URLRequest(url: list.url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)
-        request.setValue("Sieve/1.0 (iOS content blocker)", forHTTPHeaderField: "User-Agent")
+        request.setValue("Sieve/1.0 (iOS DNS filter)", forHTTPHeaderField: "User-Agent")
         request.setValue(previous?.etag, forHTTPHeaderField: "If-None-Match")
         request.setValue(previous?.lastModified, forHTTPHeaderField: "If-Modified-Since")
         do {
@@ -39,34 +39,22 @@ public struct URLSessionListDownloader: ListDownloading {
 }
 
 public struct BuildOutput: Sendable {
-    public var shards: [BlockerShard: Data]
-    public var advanced: Data
     public var dns: Data
-    public var ruleCounts: [BlockerShard: Int]
-    public var advancedRuleCount: Int
     public var dnsDomainCount: Int
-    public var truncatedCount: Int
-    public var stats: PipelineStats
 
-    public init(shards: [BlockerShard: Data], advanced: Data, dns: Data, ruleCounts: [BlockerShard: Int],
-                advancedRuleCount: Int, dnsDomainCount: Int, truncatedCount: Int, stats: PipelineStats) {
-        self.shards = shards
-        self.advanced = advanced
+    public var listDomainCounts: [String: Int]
+
+    public init(dns: Data, dnsDomainCount: Int, listDomainCounts: [String: Int] = [:]) {
         self.dns = dns
-        self.ruleCounts = ruleCounts
-        self.advancedRuleCount = advancedRuleCount
         self.dnsDomainCount = dnsDomainCount
-        self.truncatedCount = truncatedCount
-        self.stats = stats
+        self.listDomainCounts = listDomainCounts
     }
 }
 
 public struct PublishResult: Sendable {
-    public var changedShards: [BlockerShard]
     public var dnsChanged: Bool
 
-    public init(changedShards: [BlockerShard], dnsChanged: Bool) {
-        self.changedShards = changedShards
+    public init(dnsChanged: Bool) {
         self.dnsChanged = dnsChanged
     }
 }
@@ -168,44 +156,25 @@ public struct FilterUpdater: FilterCompiling {
         FileManager.default.fileExists(atPath: paths.listText(id: list.id).path)
     }
 
-    /// Converts cached text and user rules without writing to the shared container.
+    /// Builds the DNS blocklist from cached text and user rules.
     public func build(settings: SieveSettings) throws -> BuildOutput {
         try Task.checkCancellation()
-        var sources: [FilterSource] = []
-        var dnsTexts: [String] = []
+        var builder = DNSBlocklistBuilder()
+        var listDomainCounts: [String: Int] = [:]
         for list in settings.lists.filter(\.enabled).sorted(by: { $0.id < $1.id }) {
             try Task.checkCancellation()
             guard let data = try? Data(contentsOf: paths.listText(id: list.id)) else { continue }
-            let text = String(decoding: data, as: UTF8.self)
-            switch list.target {
-            case .contentBlocker(let shard):
-                sources.append(FilterSource(id: list.id, text: text, shard: shard))
-            case .dns:
-                dnsTexts.append(text)
-            }
+            let previousCount = builder.blockingEntryCount
+            builder.add(listText: String(decoding: data, as: UTF8.self))
+            listDomainCounts[list.id] = builder.blockingEntryCount - previousCount
         }
-        if !settings.userRules.isEmpty {
-            sources.append(FilterSource(id: "user-rules", text: settings.userRules, shard: .custom, trusted: true))
-            dnsTexts.append(settings.userRules)
-        }
-
-        // The DNS list doesn't depend on the conversion, so it's built alongside it. The work
-        // runs on GCD threads, outside this task, so cancellation is checked once both finish.
-        let (converted, dns) = concurrently({ [sources] in
-            Result { try FilterPipeline().run(sources: sources) }
-        }, { [dnsTexts] in
-            var builder = DNSBlocklistBuilder()
-            for text in dnsTexts { builder.add(listText: text) }
-            return (data: builder.build(), domainCount: builder.blockedCount)
-        })
-        let output = try converted.get()
+        let beforeUserRules = builder.blockingEntryCount
+        builder.add(listText: settings.userRules)
+        listDomainCounts["user-rules"] = builder.blockingEntryCount - beforeUserRules
         try Task.checkCancellation()
-        let advanced = try output.advanced.encoded()
+        let dns = builder.build()
         try Task.checkCancellation()
-        return BuildOutput(shards: output.shards.mapValues(\.json), advanced: advanced, dns: dns.data,
-                           ruleCounts: output.shards.mapValues(\.ruleCount), advancedRuleCount: output.advanced.rules.count,
-                           dnsDomainCount: dns.domainCount, truncatedCount: output.shards.values.reduce(0) { $0 + $1.truncated },
-                           stats: output.stats)
+        return BuildOutput(dns: dns, dnsDomainCount: builder.blockedCount, listDomainCounts: listDomainCounts)
     }
 
     public func publish(_ output: BuildOutput, fingerprint: String) throws -> PublishResult {
@@ -213,25 +182,12 @@ public struct FilterUpdater: FilterCompiling {
         try paths.createDirectories()
         let dnsChanged = try writeIfChanged(output.dns, to: paths.dnsBlocklist)
         defer { if dnsChanged { DarwinNotification.dnsBlocklistChanged.post() } }
-        _ = try writeIfChanged(output.advanced, to: paths.advancedRules)
-        var changedShards: [BlockerShard] = []
-        for shard in BlockerShard.allCases {
-            guard let data = output.shards[shard], try writeIfChanged(data, to: paths.shard(shard)) else { continue }
-            changedShards.append(shard)
-        }
-        if !changedShards.isEmpty {
-            try SafariStateStore(paths: paths).update { states in
-                for shard in changedShards { states[shard]?.rejected = nil }
-            }
-        }
 
         try Task.checkCancellation()
-        let counts = Dictionary(uniqueKeysWithValues: output.ruleCounts.map { ($0.key.rawValue, $0.value) })
-        let record = BuildRecord(fingerprint: fingerprint, date: .now, ruleCounts: counts,
-                                 advancedRuleCount: output.advancedRuleCount, dnsDomainCount: output.dnsDomainCount,
-                                 unsupportedCount: output.stats.unsupported, truncatedCount: output.truncatedCount)
+        let record = BuildRecord(fingerprint: fingerprint, date: .now, dnsDomainCount: output.dnsDomainCount,
+                                 listDomainCounts: output.listDomainCounts)
         try JSONFile.write(record, to: paths.build)
-        return PublishResult(changedShards: changedShards, dnsChanged: dnsChanged)
+        return PublishResult(dnsChanged: dnsChanged)
     }
 
     private func writeIfChanged(_ data: Data, to url: URL) throws -> Bool {
@@ -242,21 +198,14 @@ public struct FilterUpdater: FilterCompiling {
     }
 
     public struct CompileResult: Sendable {
-        public var changedShards: [BlockerShard]
-        public var ruleCounts: [BlockerShard: Int]
-        public var advancedRuleCount: Int
         public var dnsDomainCount: Int
-        public var truncatedCount: Int
         public var dnsChanged: Bool
-        public var stats: PipelineStats
     }
 
     public func compile(settings: SieveSettings) async throws -> CompileResult {
         let fingerprint = BuildInputs.fingerprint(settings: settings, downloads: DownloadsStore(paths: paths).load())
         let output = try build(settings: settings)
         let result = try publish(output, fingerprint: fingerprint)
-        return CompileResult(changedShards: result.changedShards, ruleCounts: output.ruleCounts,
-                             advancedRuleCount: output.advancedRuleCount, dnsDomainCount: output.dnsDomainCount,
-                             truncatedCount: output.truncatedCount, dnsChanged: result.dnsChanged, stats: output.stats)
+        return CompileResult(dnsDomainCount: output.dnsDomainCount, dnsChanged: result.dnsChanged)
     }
 }

@@ -63,6 +63,58 @@ final class DNSBlocklistTests: XCTestCase {
         XCTAssertEqual(builder.skipped, 2)
     }
 
+    func testListConditionsHandleNestingElseAndNegation() throws {
+        var builder = DNSBlocklistBuilder()
+        builder.add(listText: """
+            !#if (env_mobile && !env_firefox) || cap_html_filtering
+            ||mobile.example^
+            !#if !(env_mobile && env_safari)
+            ||never.example^
+            !#else
+            ||nested.example^
+            !#endif
+            !#else
+            ||desktop.example^
+            !#if env_safari
+            ||inactive-parent.example^
+            !#endif
+            !#endif
+            !#if env_mobile || env_chromium && ext_ubol
+            ||precedence.example^
+            !#endif
+            !#if !(!env_safari || env_firefox)
+            @@||allowed.mobile.example^
+            !#endif
+            !#if env_chromium
+            ||unterminated.example^
+            """)
+        builder.add(listText: "||next-list.example^")
+        let list = try DNSBlocklist(data: builder.build())
+        for host in ["mobile", "nested", "precedence", "next-list"] {
+            XCTAssertTrue(list.isBlocked("\(host).example"), host)
+        }
+        for host in ["never", "desktop", "inactive-parent", "unterminated", "allowed.mobile"] {
+            XCTAssertFalse(list.isBlocked("\(host).example"), host)
+        }
+        XCTAssertEqual(builder.blockingEntryCount, 4)
+        XCTAssertEqual(builder.skipped, 0)
+    }
+
+    func testSyntaxOutsideDNSIsIgnored() throws {
+        var builder = DNSBlocklistBuilder()
+        builder.add(listText: """
+            cosmetic.example##.ad
+            exception.example#@#.ad
+            scriptlet.example#%#//scriptlet('noop')
+            ||partial.example
+            ||options.example^$important,
+            0.0.0.0 hosts.example ## comment
+            """)
+        let list = try DNSBlocklist(data: builder.build())
+        XCTAssertEqual(list.blockedCount, 1)
+        XCTAssertTrue(list.isBlocked("hosts.example"))
+    }
+
     func testRejectsCorruptData() {
         XCTAssertThrowsError(try DNSBlocklist(data: Data("nope".utf8)))
         var data = DNSBlocklistBuilder().build()

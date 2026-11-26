@@ -2,83 +2,6 @@ import FilterKit
 @testable import SieveShared
 import XCTest
 
-final class ContentBlockerMergerTests: XCTestCase {
-    func rule(_ filter: String) -> ContentBlockerRule {
-        ContentBlockerRule(trigger: .init(urlFilter: filter), action: .init(type: .block))
-    }
-
-    func testMergeAppendsAllowlist() throws {
-        let base = try ContentBlockerRule.encode([rule("a"), rule("b")])
-        let merged = try ContentBlockerMerger.merge(baseData: base, extraRules: ContentBlockerRule.allowlistRules(for: ["x.com"]))
-        let decoded = try JSONDecoder().decode([ContentBlockerRule].self, from: merged)
-        XCTAssertEqual(decoded.count, 3)
-        XCTAssertEqual(decoded.last?.action.type, .ignorePreviousRules)
-    }
-
-    func testMergeHandlesEmptyAndWhitespace() throws {
-        XCTAssertTrue(try ContentBlockerMerger.merge(baseData: Data("  [ ]\n".utf8), extraRules: []).isEmpty)
-        // Damaged shards fail instead of becoming "no rules" (an empty blocker Safari would accept).
-        for damaged in ["", "[{\"action\":", "{}", "[1]", "[{\"a\":1},"] {
-            XCTAssertThrowsError(try ContentBlockerMerger.merge(baseData: Data(damaged.utf8), extraRules: []), damaged)
-        }
-        let onlyAllowlist = try ContentBlockerMerger.merge(baseData: Data("[]".utf8), extraRules: ContentBlockerRule.allowlistRules(for: ["x.com"]))
-        XCTAssertEqual(try JSONDecoder().decode([ContentBlockerRule].self, from: onlyAllowlist).count, 1)
-    }
-
-    func testFileMergeHandsOverShardWithoutAllowlist() throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let base = dir.appendingPathComponent("shard.json")
-        try ContentBlockerRule.encode([rule("a")]).write(to: base)
-        XCTAssertEqual(try ContentBlockerMerger.merge(base: base, allowlist: [], output: dir.appendingPathComponent("out.json")).url, base,
-                       "no exemptions: the shard itself, uncopied")
-        try Data("[{\"a\":".utf8).write(to: base)
-        XCTAssertThrowsError(try ContentBlockerMerger.merge(base: base, allowlist: [], output: dir.appendingPathComponent("out.json")),
-                             "still validated")
-    }
-
-    func testFileMergeWritesPlaceholderWhenEmpty() throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let out = dir.appendingPathComponent("out.json")
-        let merged = try ContentBlockerMerger.merge(base: dir.appendingPathComponent("missing.json"), allowlist: [], output: out)
-        let decoded = try JSONDecoder().decode([ContentBlockerRule].self, from: Data(contentsOf: merged.url))
-        XCTAssertEqual(decoded.count, 1)
-        XCTAssertEqual(merged.shardHash, Digest.sha256(Data("[]".utf8)), "a missing shard is served as no rules")
-    }
-
-    func testMergeReturnsHashOfBytesItRead() throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let base = dir.appendingPathComponent("shard.json")
-        let old = try ContentBlockerRule.encode([rule("old")])
-        try old.write(to: base)
-        let merged = try ContentBlockerMerger.merge(base: base, allowlist: ["x.com"], output: dir.appendingPathComponent("out.json"))
-        // The app publishes a new shard (atomically) after the merge read the old one.
-        try ContentBlockerRule.encode([rule("new")]).write(to: base, options: .atomic)
-        XCTAssertEqual(merged.shardHash, Digest.sha256(old))
-        let served = try JSONDecoder().decode([ContentBlockerRule].self, from: Data(contentsOf: merged.url))
-        XCTAssertEqual(served.first?.trigger.urlFilter, "old")
-
-        let direct = try ContentBlockerMerger.merge(base: base, allowlist: [], output: dir.appendingPathComponent("out2.json"))
-        XCTAssertEqual(direct.shardHash, try Digest.sha256(fileAt: base))
-    }
-
-    func testInaccessibleShardIsNotMissing() throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let shards = dir.appendingPathComponent("shards")
-        try FileManager.default.createDirectory(at: shards, withIntermediateDirectories: true)
-        let base = shards.appendingPathComponent("general.json")
-        try ContentBlockerRule.encode([rule("a")]).write(to: base)
-        // No search permission on its directory: it exists but can't be reached.
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: shards.path)
-        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: shards.path) }
-        XCTAssertThrowsError(try ContentBlockerMerger.merge(base: base, allowlist: [], output: dir.appendingPathComponent("out.json")),
-                             "must fail, not hand Safari the empty placeholder")
-    }
-}
-
 final class SettingsTests: XCTestCase {
     func tempPaths() -> SharedPaths {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -98,6 +21,55 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(loaded.lists.count, FilterCatalog.defaults.count, "new catalog lists are merged back in")
     }
 
+    func testCatalogIDsGroupsAndDefaults() {
+        let lists = FilterCatalog.defaults
+        XCTAssertEqual(lists.count, 72)
+        XCTAssertEqual(Set(lists.map(\.id)).count, 72)
+        XCTAssertEqual(lists.filter { $0.group != .dns }.count, 70)
+        XCTAssertEqual(Set(lists.filter(\.enabled).map(\.id)), [
+            "ublock-filters", "ublock-badware", "ublock-privacy", "ublock-unbreak",
+            "ublock-quick-fixes", "easylist", "easyprivacy", "urlhaus-1", "plowe-0", "adguard-dns",
+        ])
+        XCTAssertEqual(FilterListGroup.allCases, [.dns, .builtIn, .ads, .privacy, .malware,
+                                                  .multipurpose, .annoyances, .regions, .custom])
+        XCTAssertEqual(FilterCatalog.entry(id: "urlhaus-1")?.group, .malware)
+        XCTAssertEqual(FilterCatalog.entry(id: "JPN-1")?.group, .regions)
+        XCTAssertNil(FilterCatalog.entry(id: "ublock-cookies-easylist"))
+    }
+
+    func testRegionalListsOnlyAutoEnableOnFirstLaunch() throws {
+        let store = SettingsStore(paths: tempPaths())
+        let initial = try store.load(preferredLanguages: ["de-CH", "zh-Hant-TW", "en"])
+        let enabledRegions = { (settings: SieveSettings) in
+            Set(settings.lists.filter { $0.group == .regions && $0.enabled }.map(\.id))
+        }
+        XCTAssertEqual(enabledRegions(initial), ["DEU-0", "CHN-0"])
+        XCTAssertEqual(enabledRegions(try store.load(preferredLanguages: ["ja-JP"])), ["DEU-0", "CHN-0"])
+        try store.update { settings in
+            let index = try XCTUnwrap(settings.lists.firstIndex { $0.id == "DEU-0" })
+            settings.lists[index].enabled = false
+            settings.lists.removeAll { $0.id == "JPN-1" }
+        }
+        XCTAssertEqual(enabledRegions(try store.load(preferredLanguages: ["de-DE", "ja-JP"])), ["CHN-0"])
+    }
+
+    func testMergeRefreshesKnownListsAndDropsRetiredOnes() throws {
+        let store = SettingsStore(paths: tempPaths())
+        let oldURL = URL(string: "https://example.com/old")!
+        let outdated = FilterListConfig(id: "easylist", name: "Old name", url: oldURL, enabled: false)
+        let retired = FilterListConfig(id: "adguard-base", name: "Retired", url: oldURL, enabled: true)
+        let custom = FilterListConfig(id: "mine", name: "Mine", url: oldURL, enabled: true, isCustom: true)
+        XCTAssertEqual(retired.group, .custom)
+        try store.update { $0.lists = [outdated, retired, custom] }
+        let loaded = try store.load(preferredLanguages: ["ja-JP"])
+        var updated = try XCTUnwrap(FilterCatalog.entry(id: "easylist"))
+        updated.enabled = false
+        XCTAssertEqual(loaded.lists.first { $0.id == "easylist" }, updated)
+        XCTAssertEqual(loaded.lists.first { $0.id == custom.id }, custom)
+        XCTAssertNil(loaded.lists.first { $0.id == retired.id })
+        XCTAssertEqual(loaded.lists.first { $0.id == "JPN-1" }?.enabled, false)
+    }
+
     func testSetAllowlisted() {
         var settings = SieveSettings()
         XCTAssertTrue(settings.setAllowlisted("WWW.Example.com", true))
@@ -105,7 +77,7 @@ final class SettingsTests: XCTestCase {
         XCTAssertTrue(settings.isAllowlisted("shop.example.com"))
         XCTAssertFalse(settings.setAllowlisted("example.com", false))
         XCTAssertTrue(settings.allowlist.isEmpty)
-        // Setting a state is idempotent (a stale popup can't flip it the wrong way).
+        // Repeating an edit keeps the same state.
         XCTAssertTrue(settings.setAllowlisted("www.example.com", true))
         XCTAssertTrue(settings.setAllowlisted("example.com", true))
         XCTAssertEqual(settings.allowlist, ["example.com"])
@@ -119,22 +91,20 @@ final class SettingsTests: XCTestCase {
         try paths.createDirectories()
         var settings = SieveSettings()
         for list in settings.lists where list.enabled {
-            switch list.target {
-            case .contentBlocker: try Data("||ads-\(list.id).com^\n##.ad".utf8).write(to: paths.listText(id: list.id))
-            case .dns: try Data("0.0.0.0 dns-blocked.com".utf8).write(to: paths.listText(id: list.id))
-            }
+            try Data("0.0.0.0 dns-blocked.com".utf8).write(to: paths.listText(id: list.id))
         }
-        settings.userRules = "||user-blocked.com^"
+        settings.userRules = "||user-blocked.com^\n@@||allowed.dns-blocked.com^"
         settings.allowlist = ["dns-blocked.com"]
         let updater = FilterUpdater(paths: paths)
         let result = try await updater.compile(settings: settings)
-        XCTAssertEqual(Set(result.changedShards), [.general, .privacy, .social, .annoyances, .custom])
+        XCTAssertTrue(result.dnsChanged)
+        XCTAssertEqual(result.dnsDomainCount, 2)
         let again = try await updater.compile(settings: settings)
-        XCTAssertEqual(again.changedShards, [], "unchanged output is not rewritten")
         XCTAssertFalse(again.dnsChanged)
 
         let dns = try DNSBlocklist(contentsOf: paths.dnsBlocklist)
         XCTAssertTrue(dns.isBlocked("user-blocked.com"))
+        XCTAssertFalse(dns.isBlocked("allowed.dns-blocked.com"))
         XCTAssertTrue(dns.isBlocked("dns-blocked.com"), "the user allowlist is applied live by the tunnel, not baked in")
     }
 
@@ -160,14 +130,14 @@ final class SettingsTests: XCTestCase {
         let paths = tempPaths()
         try paths.createDirectories()
         let store = SettingsStore(paths: paths)
-        XCTAssertEqual(try store.load(), SieveSettings(), "missing: defaults")
+        XCTAssertEqual(try store.load(preferredLanguages: ["en-US"]), SieveSettings(), "missing: defaults")
         try Data("{ damaged".utf8).write(to: paths.settings)
         XCTAssertThrowsError(try store.load()) { error in
             guard case SettingsStore.ReadError.damaged = error else { return XCTFail("\(error)") }
         }
         let kept = try XCTUnwrap(store.setAsideIfDamaged())
         XCTAssertEqual(try Data(contentsOf: kept), Data("{ damaged".utf8), "the damaged file is kept")
-        XCTAssertEqual(try store.load(), SieveSettings())
+        XCTAssertEqual(try store.load(preferredLanguages: ["en-US"]), SieveSettings())
     }
 
     func testUnreadableSettingsAreNotDefaults() throws {

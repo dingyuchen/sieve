@@ -1,4 +1,3 @@
-import FilterKit
 import Foundation
 import SieveShared
 
@@ -24,7 +23,7 @@ func download(lists: [FilterListConfig], root: URL, retries: Int) async throws -
                     let elapsed = seconds(of: clock.now - began)
                     if error == nil || attempt > retries {
                         let bytes = (try? FileManager.default.attributesOfItem(atPath: paths.listText(id: list.id).path)[.size] as? Int) ?? 0
-                        return DownloadReport.List(id: list.id, target: Manifest.name(of: list.target), seconds: elapsed,
+                        return DownloadReport.List(id: list.id, seconds: elapsed,
                                                    bytes: error == nil ? bytes : 0, attempts: attempt, error: error)
                     }
                 }
@@ -38,10 +37,7 @@ func download(lists: [FilterListConfig], root: URL, retries: Int) async throws -
 
     let order = Dictionary(uniqueKeysWithValues: lists.enumerated().map { ($1.id, $0) })
     let sorted = results.sorted { order[$0.id, default: 0] < order[$1.id, default: 0] }
-    let manifest = Manifest(date: Date(), lists: sorted.filter { $0.error == nil }.compactMap { result in
-        guard let list = lists.first(where: { $0.id == result.id }) else { return nil }
-        return Manifest.Entry(id: list.id, target: result.target, url: list.url.absoluteString, bytes: result.bytes)
-    })
+    let manifest = Manifest(listIDs: sorted.filter { $0.error == nil }.map(\.id))
     try JSONEncoder.bench.encode(manifest).write(to: Manifest.url(in: root), options: .atomic)
     return DownloadReport(date: Date(), totalSeconds: total, lists: sorted)
 }

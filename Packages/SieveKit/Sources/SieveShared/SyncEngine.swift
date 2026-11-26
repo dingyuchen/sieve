@@ -1,7 +1,7 @@
 import Foundation
 
 public actor SyncEngine {
-    public enum Phase: Equatable, Sendable { case idle, downloading, building, reloading }
+    public enum Phase: Equatable, Sendable { case idle, downloading, building }
 
     public struct Progress: Equatable, Sendable {
         public var phase: Phase
@@ -20,7 +20,6 @@ public actor SyncEngine {
     private let paths: SharedPaths
     private let downloader: ListDownloading
     private let compiler: FilterCompiling
-    private let reconciler: Reconciler
     private let refreshInterval: TimeInterval
     private let retryInterval: TimeInterval
     private let missingTextRetryInterval: TimeInterval
@@ -36,14 +35,13 @@ public actor SyncEngine {
     public private(set) var lastBuildError: String?
 
     public init(paths: SharedPaths = .current, downloader: ListDownloading, compiler: FilterCompiling,
-                reloader: SafariReloading, refreshInterval: TimeInterval = 24 * 60 * 60,
+                refreshInterval: TimeInterval = 24 * 60 * 60,
                 retryInterval: TimeInterval = 60 * 60, missingTextRetryInterval: TimeInterval = 60,
-                debounce: Duration = .seconds(1), retryDelay: Duration = .milliseconds(300),
+                debounce: Duration = .seconds(1),
                 onProgress: @escaping @Sendable (Progress) -> Void = { _ in }) {
         self.paths = paths
         self.downloader = downloader
         self.compiler = compiler
-        self.reconciler = Reconciler(paths: paths, reloader: reloader, retryDelay: retryDelay)
         self.refreshInterval = refreshInterval
         self.retryInterval = retryInterval
         self.missingTextRetryInterval = missingTextRetryInterval
@@ -54,7 +52,7 @@ public actor SyncEngine {
     /// Whether a caller asked for another pass of the run in progress.
     var rerunRequested: Bool { again }
 
-    /// Reconciles shared state, optionally refreshing all enabled lists first. A call during a
+    /// Updates the DNS blocklist, optionally refreshing all enabled lists first. A call during a
     /// run asks it for another pass and returns when that run, extra pass included, finishes.
     /// Cancelling any caller stops the run; it is safe to interrupt at any point.
     public func run(forceDownload: Bool = false) async {
@@ -81,6 +79,7 @@ public actor SyncEngine {
             current = nil
             onProgress(.idle)
         }
+        paths.removeLegacySafariFiles()
         repeat {
             again = false
             guard !Task.isCancelled, let settings = try? SettingsStore(paths: paths).load() else { return }
@@ -123,13 +122,6 @@ public actor SyncEngine {
             } else {
                 lastBuildError = nil
             }
-
-            guard !Task.isCancelled else { return }
-            await reconciler.reconcile(rollback: true, shouldStop: { [weak self] in
-                await self?.again ?? true
-            }, progress: { [onProgress] completed, total in
-                onProgress(Progress(phase: .reloading, completed: completed, total: total))
-            })
         } while again && !Task.isCancelled
     }
 
