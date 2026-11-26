@@ -7,14 +7,13 @@ struct UserRulesView: View {
     @FocusState private var editing: Bool
 
     private static let examples = """
-    ! Block a domain everywhere (Safari + DNS)
-    ||ads.example.com^
-    ! Hide an element on one site
-    example.com##.sponsored-banner
-    ! Unblock something a list breaks
-    @@||cdn.example.com/player.js
-    ! Scriptlet (needs Sieve Advanced)
-    example.com##+js(set-constant, adsEnabled, false)
+    ! Block a domain
+    ||ads.example^
+    ! Allow a domain
+    @@||ok.example^
+    ! Hosts file entry or plain domain
+    0.0.0.0 tracker.example
+    telemetry.example
     """
 
     var body: some View {
@@ -36,7 +35,7 @@ struct UserRulesView: View {
                         }
                     }
                     .padding(.horizontal)
-                Text("Your rules go into the Custom Rules blocker. Your exceptions (@@) apply to every blocker. JavaScript rules (#%#) are allowed here because you wrote them.")
+                Text("Enter one DNS rule per line. Use ||domain^, a hosts file entry, or a plain domain to block it. Use @@||domain^ to allow it.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding()

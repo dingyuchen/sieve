@@ -1,6 +1,6 @@
+import Combine
 import FilterKit
 import Foundation
-import SafariServices
 import SieveShared
 
 @MainActor
@@ -16,11 +16,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var settingsIssue: SettingsIssue?
     @Published private(set) var build = BuildRecord.load()
     @Published private(set) var downloads = DownloadsStore().load()
-    @Published private(set) var safari = SafariStateStore().load()
     @Published private(set) var buildError: String?
     @Published private(set) var progress: SyncEngine.Progress = .idle
-    @Published private(set) var blockerEnabled: [BlockerShard: Bool] = [:]
-    @Published private(set) var advancedProtectionConfigured = false
     @Published private(set) var dnsStats = (queries: 0, blocked: 0)
     @Published private(set) var dnsError: String?
 
@@ -29,17 +26,15 @@ final class AppModel: ObservableObject {
     private let store = SettingsStore()
     private var progressObservation: Task<Void, Never>?
     private var settingsObservation: DarwinNotification.Observation?
-    private var websiteAccessObservation: DarwinNotification.Observation?
-    private var advancedStatusRequest: UUID?
-    private var advancedExtensionEnabled: Bool?
     private var settingsUnavailable = false
 
     init() {
         let (updates, continuation) = AsyncStream<SyncEngine.Progress>.makeStream()
-        engine = SyncEngine(downloader: URLSessionListDownloader(), compiler: FilterUpdater(),
-                            reloader: SafariBlockerReloader()) { progress in
-            continuation.yield(progress)
-        }
+        engine = SyncEngine(
+            downloader: URLSessionListDownloader(),
+            compiler: FilterUpdater(),
+            onProgress: { progress in continuation.yield(progress) }
+        )
 
         do {
             settings = try store.load()
@@ -69,10 +64,6 @@ final class AppModel: ObservableObject {
                 self.progress = progress
             }
         }
-        // Another process's write (the Safari popup) is only shown here, never reconciled: the
-        // popup reconciles its own change, and reloading the same shards at the same moment
-        // would make both serves ambiguous. The app's own edits run via `persist`, and
-        // `becameActive` picks up anything left owed.
         settingsObservation = DarwinNotification.settingsChanged.observe { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
@@ -80,18 +71,13 @@ final class AppModel: ObservableObject {
                 await self.refreshFromDisk()
             }
         }
-        websiteAccessObservation = DarwinNotification.safariWebsiteAccessChanged.observe { [weak self] in
-            Task { @MainActor in self?.refreshAdvancedProtectionStatus() }
-        }
     }
 
     deinit {
         progressObservation?.cancel()
     }
 
-    var enabledBlockerCount: Int { blockerEnabled.values.filter { $0 }.count }
-
-    /// Applies the edit to the latest stored settings so popup changes are preserved.
+    /// Applies the edit to the latest stored settings.
     @discardableResult
     func persist(_ edit: (inout SieveSettings) -> Void) -> Bool {
         guard !settingsUnavailable else { return false }
@@ -139,7 +125,6 @@ final class AppModel: ObservableObject {
         buildError = await engine.lastBuildError
         build = BuildRecord.load()
         downloads = DownloadsStore().load()
-        safari = SafariStateStore().load()
     }
 
     func sync(forceDownload: Bool = false) async {
@@ -150,7 +135,6 @@ final class AppModel: ObservableObject {
     }
 
     func becameActive() async {
-        refreshAdvancedProtectionStatus()
         await refreshStatus()
         await sync()
     }
@@ -158,41 +142,8 @@ final class AppModel: ObservableObject {
     // MARK: Status
 
     func refreshStatus() async {
-        var states: [BlockerShard: Bool] = [:]
-        for shard in BlockerShard.allCases {
-            let state = try? await SFContentBlockerManager.stateOfContentBlocker(withIdentifier: AppGroup.contentBlockerIdentifier(shard))
-            states[shard] = state?.isEnabled ?? false
-        }
-        blockerEnabled = states
         dnsStats = DNSStats.read()
         await tunnel.load()
-    }
-
-    private func refreshAdvancedProtectionStatus() {
-        let request = UUID()
-        advancedStatusRequest = request
-        let allowsAllWebsites = SafariWebsiteAccess.allowsAllWebsites
-        guard allowsAllWebsites else {
-            advancedProtectionConfigured = false
-            return
-        }
-        guard #available(iOS 26.2, *) else {
-            advancedProtectionConfigured = true
-            return
-        }
-        SFSafariExtensionManager.getStateOfExtension(withIdentifier: AppGroup.webExtensionIdentifier) { [weak self] state, _ in
-            Task { @MainActor in
-                guard let self, self.advancedStatusRequest == request else { return }
-                if let state { self.advancedExtensionEnabled = state.isEnabled }
-                self.advancedProtectionConfigured = self.advancedExtensionEnabled != false && SafariWebsiteAccess.allowsAllWebsites
-            }
-        }
-        // SafariServices can leave its reply pending in the simulator.
-        Task { [weak self] in
-            try? await Task.sleep(for: .seconds(3))
-            guard let self, self.advancedStatusRequest == request else { return }
-            self.advancedProtectionConfigured = self.advancedExtensionEnabled != false && SafariWebsiteAccess.allowsAllWebsites
-        }
     }
 
     // MARK: Allowlist
