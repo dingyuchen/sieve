@@ -201,6 +201,7 @@ public struct FilterUpdater: FilterCompiling {
         let output = try converted.get()
         try Task.checkCancellation()
         let advanced = try output.advanced.encoded()
+        try Task.checkCancellation()
         return BuildOutput(shards: output.shards.mapValues(\.json), advanced: advanced, dns: dns.data,
                            ruleCounts: output.shards.mapValues(\.ruleCount), advancedRuleCount: output.advanced.rules.count,
                            dnsDomainCount: dns.domainCount, truncatedCount: output.shards.values.reduce(0) { $0 + $1.truncated },

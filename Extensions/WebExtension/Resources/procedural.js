@@ -123,8 +123,9 @@ const SieveProcedural = (() => {
         return allElements(nodes, root).filter((el) => re.test(el.textContent || ""));
       }
       case "min-text-length": {
-        // A threshold that isn't a whole number matches nothing, rather than every element.
-        if (!/^\s*\d+\s*$/.test(arg)) return [];
+        // A threshold that isn't a whole number makes the whole rule invalid: matching
+        // nothing here would make a surrounding :if-not() match everything.
+        if (!/^\s*\d+\s*$/.test(arg)) throw new Error("invalid :min-text-length threshold");
         const n = Number(arg);
         return allElements(nodes, root).filter((el) => (el.textContent || "").length >= n);
       }

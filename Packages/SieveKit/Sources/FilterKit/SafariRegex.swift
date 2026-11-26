@@ -16,10 +16,7 @@ public enum SafariRegex {
         var out: [UInt8] = []
         out.reserveCapacity(s.count + 48)
         var anchoredEnd = false
-        func hasSuffix(_ suffix: StaticString) -> Bool {
-            out.count >= suffix.utf8CodeUnitCount
-                && out.suffix(suffix.utf8CodeUnitCount).elementsEqual(UnsafeBufferPointer(start: suffix.utf8Start, count: suffix.utf8CodeUnitCount))
-        }
+        func endsWithWildcard() -> Bool { out.suffix(2).elementsEqual(".*".utf8) }
 
         if s.starts(with: "||".utf8) {
             out.append(contentsOf: domainAnchor.utf8)
@@ -39,7 +36,7 @@ public enum SafariRegex {
             let isLast = idx + 1 == s.endIndex
             switch c {
             case UInt8(ascii: "*"):
-                if !hasSuffix(".*") { out.append(contentsOf: ".*".utf8) }
+                if !endsWithWildcard() { out.append(contentsOf: ".*".utf8) }
             case UInt8(ascii: "^"):
                 if isLast && !anchoredEnd {
                     // Separator or end of the URL. Alternation is unavailable, so use an optional group.
@@ -59,9 +56,9 @@ public enum SafariRegex {
             }
             idx += 1
         }
-        if anchoredEnd && !hasSuffix("$") { out.append(UInt8(ascii: "$")) }
+        if anchoredEnd && out.last != UInt8(ascii: "$") { out.append(UInt8(ascii: "$")) }
         if out.starts(with: ".*".utf8) { out.removeFirst(2) }
-        if hasSuffix(".*") { out.removeLast(2) }
+        if endsWithWildcard() { out.removeLast(2) }
         return out.isEmpty ? ".*" : String(decoding: out, as: UTF8.self)
     }
 
