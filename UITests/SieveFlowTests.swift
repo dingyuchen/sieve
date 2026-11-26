@@ -60,6 +60,10 @@ final class SieveFlowTests: XCTestCase {
         for _ in 0..<20 where !custom.isHittable { app.swipeUp() }
         waitFor(custom)
         waitUntil(timeout: 120, "Custom DNS list should finish downloading") { custom.label.contains("Updated") }
+        // The last row can sit under the floating tab bar while still counting as hittable; a
+        // swipe there would hit the tab bar instead, so scroll until the row is clear of it.
+        let tabBar = app.tabBars.firstMatch
+        for _ in 0..<5 where tabBar.exists && custom.frame.maxY > tabBar.frame.minY { app.swipeUp() }
         pause()
         custom.swipeLeft()
         waitFor(app.buttons["Delete"]).tap()
@@ -182,7 +186,13 @@ final class SieveFlowTests: XCTestCase {
         attachScreenshot("DNS protection error in Simulator")
         pause(3)
         #else
-        XCTAssertFalse(dnsError.exists, "DNS protection should start successfully")
+        // On a device with a passcode, iOS asks for it before saving the VPN configuration
+        // (only the first time). Give whoever runs the flow time to enter it.
+        waitUntil(timeout: 90, "DNS protection should start, or show why it couldn't") {
+            dnsError.exists || (dns.value as? String == "1" && app.buttons.matching(
+                NSPredicate(format: "label BEGINSWITH 'Upstream resolver'")).firstMatch.exists)
+        }
+        XCTAssertFalse(dnsError.exists, "DNS protection should start successfully: \(dnsError.label)")
         XCTAssertEqual(dns.value as? String, "1", "DNS switch should stay on")
         // Upstream picker and statistics appear while DNS is on.
         let picker = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Upstream resolver'")).firstMatch
