@@ -157,6 +157,46 @@ final class SyncEngineTests: XCTestCase {
         XCTAssertNil(BuildRecord.load(paths: paths)?.listDomainCounts[custom.id])
     }
 
+    func testRestoresListWhenInterruptedRefreshRecoversTheOriginalBytes() async throws {
+        let paths = try fixture()
+        let settings = SettingsStore(paths: paths)
+        let list = FilterListConfig(id: "test", name: "Test", url: URL(string: "https://example.com/list")!,
+                                    enabled: true, isCustom: true)
+        try settings.update { $0.lists.append(list) }
+        let original = Data("||original.example^".utf8)
+        let downloader = ScriptedDownloader([
+            list.id: [.downloaded(original, etag: "first", lastModified: nil),
+                      .failed("offline"),
+                      .downloaded(original, etag: "restored", lastModified: nil)],
+        ])
+        let engine = SyncEngine(paths: paths, downloader: downloader, compiler: FilterUpdater(paths: paths))
+        await engine.run()
+        XCTAssertTrue(try DNSBlocklist(contentsOf: paths.dnsBlocklist).isBlocked("original.example"))
+
+        // Simulate a refresh interrupted after the same URL's text was replaced.
+        try Data("||interrupted.example^".utf8).write(to: paths.listText(id: list.id), options: .atomic)
+        try settings.update { $0.userRules = "||user.example^" }
+        await engine.run()
+        let withoutList = try DNSBlocklist(contentsOf: paths.dnsBlocklist)
+        XCTAssertTrue(withoutList.isBlocked("user.example"))
+        XCTAssertFalse(withoutList.isBlocked("original.example"))
+        XCTAssertFalse(withoutList.isBlocked("interrupted.example"))
+        let fingerprint = BuildInputs.fingerprint(settings: try settings.load(), listDigests: [:])
+        XCTAssertEqual(BuildRecord.load(paths: paths)?.fingerprint, fingerprint)
+        var requests = await downloader.calls
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertNil(requests.last?.previous)
+
+        await engine.run()
+        let restored = try DNSBlocklist(contentsOf: paths.dnsBlocklist)
+        XCTAssertTrue(restored.isBlocked("original.example"))
+        XCTAssertTrue(restored.isBlocked("user.example"))
+        XCTAssertFalse(restored.isBlocked("interrupted.example"))
+        requests = await downloader.calls
+        XCTAssertEqual(requests.count, 3)
+        XCTAssertNil(requests.last?.previous)
+    }
+
     func testUnchangedDownloadsSkipBuild() async throws {
         let paths = try fixture()
         let list = FilterListConfig(id: "test", name: "Test", url: URL(string: "https://example.com/list")!,

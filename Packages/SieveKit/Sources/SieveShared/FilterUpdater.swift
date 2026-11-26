@@ -43,11 +43,14 @@ public struct BuildOutput: Sendable {
     public var dnsDomainCount: Int
 
     public var listDomainCounts: [String: Int]
+    public var listDigests: [String: String]
 
-    public init(dns: Data, dnsDomainCount: Int, listDomainCounts: [String: Int] = [:]) {
+    public init(dns: Data, dnsDomainCount: Int, listDomainCounts: [String: Int] = [:],
+                listDigests: [String: String] = [:]) {
         self.dns = dns
         self.dnsDomainCount = dnsDomainCount
         self.listDomainCounts = listDomainCounts
+        self.listDigests = listDigests
     }
 }
 
@@ -166,14 +169,23 @@ public struct FilterUpdater: FilterCompiling {
     }
 
     public func hasCachedText(for list: FilterListConfig) -> Bool {
-        FileManager.default.fileExists(atPath: paths.listText(id: list.id).path)
+        let record = DownloadsStore(paths: paths).load()[list.id]
+        return cachedText(for: list, record: record) != nil
     }
 
-    private func cachedText(for list: FilterListConfig, record: DownloadRecord?) -> Data? {
+    func verifiedDigests(for lists: [FilterListConfig], records: [String: DownloadRecord]) -> [String: String] {
+        var digests: [String: String] = [:]
+        for list in lists {
+            digests[list.id] = cachedText(for: list, record: records[list.id])?.digest
+        }
+        return digests
+    }
+
+    private func cachedText(for list: FilterListConfig, record: DownloadRecord?) -> (data: Data, digest: String)? {
         guard let hash = record?.matching(list)?.sha256,
               let data = try? Data(contentsOf: paths.listText(id: list.id)),
               Digest.sha256(data) == hash else { return nil }
-        return data
+        return (data, hash)
     }
 
     /// Builds the DNS blocklist from cached text and user rules.
@@ -182,11 +194,13 @@ public struct FilterUpdater: FilterCompiling {
         let records = DownloadsStore(paths: paths).load()
         var builder = DNSBlocklistBuilder()
         var listDomainCounts: [String: Int] = [:]
+        var listDigests: [String: String] = [:]
         for list in settings.lists.filter(\.enabled).sorted(by: { $0.id < $1.id }) {
             try Task.checkCancellation()
-            guard let data = cachedText(for: list, record: records[list.id]) else { continue }
+            guard let text = cachedText(for: list, record: records[list.id]) else { continue }
+            listDigests[list.id] = text.digest
             let previousCount = builder.blockingEntryCount
-            builder.add(listText: String(decoding: data, as: UTF8.self))
+            builder.add(listText: String(decoding: text.data, as: UTF8.self))
             listDomainCounts[list.id] = builder.blockingEntryCount - previousCount
         }
         let beforeUserRules = builder.blockingEntryCount
@@ -195,7 +209,8 @@ public struct FilterUpdater: FilterCompiling {
         try Task.checkCancellation()
         let dns = builder.build()
         try Task.checkCancellation()
-        return BuildOutput(dns: dns, dnsDomainCount: builder.blockedCount, listDomainCounts: listDomainCounts)
+        return BuildOutput(dns: dns, dnsDomainCount: builder.blockedCount,
+                           listDomainCounts: listDomainCounts, listDigests: listDigests)
     }
 
     public func publish(_ output: BuildOutput, fingerprint: String) throws -> PublishResult {
@@ -224,8 +239,8 @@ public struct FilterUpdater: FilterCompiling {
     }
 
     public func compile(settings: SieveSettings) async throws -> CompileResult {
-        let fingerprint = BuildInputs.fingerprint(settings: settings, downloads: DownloadsStore(paths: paths).load())
         let output = try build(settings: settings)
+        let fingerprint = BuildInputs.fingerprint(settings: settings, listDigests: output.listDigests)
         let result = try publish(output, fingerprint: fingerprint)
         return CompileResult(dnsDomainCount: output.dnsDomainCount, dnsChanged: result.dnsChanged)
     }
