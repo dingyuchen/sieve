@@ -70,8 +70,9 @@ struct FiltersView: View {
             FilterListRow(
                 list: binding(for: list),
                 domainCount: model.build?.listDomainCounts[list.id],
-                // A record fetched from another URL (before a catalog change) says nothing about this list.
-                download: model.downloads[list.id].flatMap { $0.sourceURL == list.url ? $0 : nil }
+                // Until the current URL downloads, the build still uses the last verified text,
+                // so its record (including a failed fetch of the new URL) describes this list.
+                download: model.downloads[list.id]
             )
             .deleteDisabled(!list.isCustom)
         }
