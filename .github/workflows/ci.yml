@@ -21,6 +21,7 @@ jobs:
           xcodegen generate
 
       - name: Build iOS app (simulator, unsigned)
+        shell: bash
         run: |
           xcodebuild -project Sieve.xcodeproj -scheme Sieve \
             -destination 'generic/platform=iOS Simulator' \

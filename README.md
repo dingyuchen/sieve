@@ -6,6 +6,18 @@ Sieve blocks ad and tracker domains across iOS apps through a local DNS filter. 
 
 For network request blocking and cosmetic filtering in Safari, use [uBlock Origin Lite from the App Store](https://apps.apple.com/us/app/ublock-origin-lite/id6745342698). It covers Safari better than Sieve's former extensions did, so Sieve dropped them to focus on DNS protection across all apps.
 
+uBlock Origin Lite requires iOS or iPadOS 18.5 or later. Sieve supports iOS 17 or later.
+
+## Filter lists
+
+Sieve mirrors uBlock Origin's filter catalog, with groups for Built-in, Ads, Privacy, Malware protection and security, Multipurpose, Annoyances, Regions and languages, and Custom. Sieve downloads uAssets lists from uBlock Origin's CDN and uses the malware-filter project's DNS-friendly variants for the malware lists.
+
+- **uBlock Origin defaults:** uBlock filters – Ads, Badware risks, Privacy, Unbreak, and Quick fixes, plus EasyList, EasyPrivacy, Online Malicious URL Blocklist, and Peter Lowe's Ad and tracking server list.
+- **DNS group:** AdGuard DNS filter is enabled by default. StevenBlack Unified Hosts is available and disabled by default.
+- **Regional lists:** On first launch, Sieve enables lists that match any of the device's preferred languages. Later language changes leave the user's list selections in place.
+
+The DNS builder evaluates `!#if` conditions with `env_mobile` and `env_safari` set to true and other flags set to false. It uses domain blocks (`||domain^`, optionally with `$important`), domain exceptions (`@@||domain^`), hosts entries, and plain domain lines. Lists made up mostly of cosmetic rules can contribute few or no DNS domains. The app shows how many blocking domain entries each list contributes before deduplication.
+
 ## Architecture
 
 ```
@@ -32,11 +44,11 @@ For network request blocking and cosmetic filtering in Safari, use [uBlock Origi
 
 - **No backend.** The app fetches lists directly from publishers. The tunnel sends allowed queries to the selected DNS-over-HTTPS resolver.
 - **Owed work is computed from disk.** `settings.json` holds the user's lists, rules, allowlist, DNS toggle and upstream choice. The app stores downloaded lists in `lists/` and their metadata in `downloads.json`. After downloading due lists, it builds `dns.bin` only when the fingerprint of the inputs changes. It writes `build.json` with that fingerprint last, so the next sync can retry an interrupted build.
-- **My Rules uses DNS rules.** The builder accepts hosts files, plain domain lists, and adblock-style `||domain^` blocks and `@@||domain^` exceptions. It skips rules with options other than `$important`. AdGuard DNS filter is enabled by default. StevenBlack Unified Hosts is available and disabled by default.
+- **My Rules uses the same DNS rule formats as filter lists.** Add your own domain blocks and exceptions in the app.
 - **The allowlist takes effect without a rebuild.** The tunnel reads it live from settings and always permits lookups for allowlisted domains.
 - **DNS lookups fit within the extension memory limit.** Blocked domains are stored as sorted 64-bit FNV-1a hashes in the memory-mapped `dns.bin` file. One million domains take about 8 MB. A lookup checks the full name and its parent domains (`a.b.ads.com` → `b.ads.com` → `ads.com`).
 
-When upgrading, Sieve drops the old built-in Safari lists and keeps custom lists as disabled DNS lists. The next sync removes the old Safari files from the App Group.
+When upgrading from the Safari version, Sieve drops the old built-in Safari lists, adds the new catalog with its default selections, and keeps custom lists as disabled DNS lists. The next sync removes the old Safari files from the App Group.
 
 ## Repository layout
 
