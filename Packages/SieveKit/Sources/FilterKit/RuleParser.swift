@@ -8,9 +8,9 @@ public struct RuleParser: Sendable {
     public init(trusted: Bool = false) { self.trusted = trusted }
 
     public func parse(_ rawLine: String) -> ParsedRule {
-        let line = rawLine.trimmingCharacters(in: .whitespaces)
-        if line.isEmpty || line.hasPrefix("!") || line.hasPrefix("[") { return .ignored }
-        if line.hasPrefix("#") && Self.cosmeticMarker(in: line, at: line.startIndex) == nil {
+        let line = rawLine.trimmingWhitespace()
+        guard let first = line.utf8.first, first != UInt8(ascii: "!"), first != UInt8(ascii: "[") else { return .ignored }
+        if first == UInt8(ascii: "#") && Self.cosmeticMarker(in: line, at: line.startIndex) == nil {
             return .ignored  // hosts-file style comment
         }
         if let cosmetic = parseCosmetic(line) { return cosmetic }
@@ -21,45 +21,53 @@ public struct RuleParser: Sendable {
 
     private enum CosmeticKind { case hide, procedural, css, cssProcedural, js }
 
-    private static let markers: [(String, CosmeticKind, Bool)] = [
+    private static let markers: [([UInt8], CosmeticKind, Bool)] = ([
         ("#@%#", .js, true), ("#%#", .js, false),
         ("#@$?#", .cssProcedural, true), ("#$?#", .cssProcedural, false),
         ("#@$#", .css, true), ("#$#", .css, false),
         ("#@?#", .procedural, true), ("#?#", .procedural, false),
         ("#@#", .hide, true), ("##", .hide, false),
-    ]
+    ] as [(String, CosmeticKind, Bool)]).map { (Array($0.0.utf8), $0.1, $0.2) }
 
-    private static func cosmeticMarker(in line: String, at idx: String.Index) -> (String, CosmeticKind, Bool)? {
-        let rest = line[idx...]
-        return markers.first { rest.hasPrefix($0.0) }
+    /// The marker starting at `idx`, which must be the index of a `#`.
+    private static func cosmeticMarker(in line: String, at idx: String.Index) -> (count: Int, kind: CosmeticKind, isException: Bool)? {
+        let rest = line.utf8[idx...]
+        return markers.first { rest.starts(with: $0.0) }.map { ($0.0.count, $0.1, $0.2) }
     }
 
-    /// Characters allowed in the domain part before a cosmetic marker.
-    private static func isDomainListChar(_ c: Character) -> Bool {
-        if !c.isASCII { return true }  // IDN; rejected later by the domain parser
-        return c.isLetter || c.isNumber || ".,~*-_".contains(c)
+    /// Bytes allowed in the domain part before a cosmetic marker.
+    private static func isDomainListByte(_ c: UInt8) -> Bool {
+        switch c {
+        case 0x80...: return true  // IDN; rejected later by the domain parser
+        case UInt8(ascii: "a")...UInt8(ascii: "z"), UInt8(ascii: "A")...UInt8(ascii: "Z"), UInt8(ascii: "0")...UInt8(ascii: "9"),
+             UInt8(ascii: "."), UInt8(ascii: ","), UInt8(ascii: "~"), UInt8(ascii: "*"), UInt8(ascii: "-"), UInt8(ascii: "_"):
+            return true
+        default: return false
+        }
     }
 
     private func parseCosmetic(_ line: String) -> ParsedRule? {
-        if line.contains("$$") || line.contains("$@$") {
+        if line.utf8Contains(byte: UInt8(ascii: "$")) {
             // HTML filtering rules (`example.com$$script[...]`)
-            if let i = line.range(of: "$$") ?? line.range(of: "$@$"),
-               line[..<i.lowerBound].allSatisfy(Self.isDomainListChar) {
+            if let i = line.utf8Range(of: "$$") ?? line.utf8Range(of: "$@$"),
+               line.utf8[..<i.lowerBound].allSatisfy(Self.isDomainListByte) {
                 return .unsupported(reason: "html filtering")
             }
         }
-        guard let hashIdx = line.firstIndex(of: "#") else { return nil }
+        guard let hashIdx = line.utf8.firstIndex(of: UInt8(ascii: "#")) else { return nil }
         let domainPart = line[..<hashIdx]
         if domainPart.hasPrefix("[$") { return .unsupported(reason: "cosmetic modifiers") }
-        guard domainPart.allSatisfy(Self.isDomainListChar) else { return nil }
-        guard let (marker, kind, isException) = Self.cosmeticMarker(in: line, at: hashIdx) else {
+        guard domainPart.utf8.allSatisfy(Self.isDomainListByte) else { return nil }
+        guard let (markerCount, kind, isException) = Self.cosmeticMarker(in: line, at: hashIdx) else {
             return domainPart.isEmpty ? .ignored : nil
         }
-        let body = String(line[line.index(hashIdx, offsetBy: marker.count)...]).trimmingCharacters(in: .whitespaces)
+        let body = line[line.utf8.index(hashIdx, offsetBy: markerCount)...].trimmingWhitespace()
         guard !body.isEmpty || (kind == .hide && isException) else { return .unsupported(reason: "empty cosmetic body") }
 
-        let domainText = domainPart.split(separator: ",").filter { $0 != "*" }.joined(separator: ",")
-        guard let domains = Domain.parseList(domainText, separator: ",") else {
+        let domainText = domainPart.utf8Contains(byte: UInt8(ascii: "*"))
+            ? domainPart.split(separator: ",").filter { $0 != "*" }.joined(separator: ",")
+            : String(domainPart)
+        guard let domains = domainText.isEmpty ? DomainConstraint() : Domain.parseList(domainText, separator: ",") else {
             return .unsupported(reason: "cosmetic domain list")
         }
 
@@ -99,7 +107,7 @@ public struct RuleParser: Sendable {
         }
         if body.hasPrefix("^") { return .unsupported(reason: "html filtering") }
         if body.isEmpty { return .unsupported(reason: "empty selector") }
-        let styleRange = body.hasSuffix(")") ? body.range(of: ":style(", options: .backwards) : nil
+        let styleRange = body.hasSuffix(")") && body.utf8Contains(":style(") ? body.range(of: ":style(", options: .backwards) : nil
         let selectorBody = styleRange.map { body[..<$0.lowerBound] } ?? body[...]
         if let op = Self.unimplementedProceduralOperator(in: selectorBody) {
             return .unsupported(reason: "procedural :\(op)")
@@ -114,30 +122,35 @@ public struct RuleParser: Sendable {
         if Self.isProcedural(selector) {
             return .advanced(AdvancedRule(kind: .procedural, value: selector, domains: domains, isException: isException))
         }
-        if selector.contains("{") || selector.contains("}") { return .unsupported(reason: "invalid selector") }
+        if selector.utf8Contains(byte: UInt8(ascii: "{")) || selector.utf8Contains(byte: UInt8(ascii: "}")) {
+            return .unsupported(reason: "invalid selector")
+        }
         return .cosmetic(CosmeticRule(selector: selector, domains: domains, isException: isException))
     }
 
-    static let proceduralPseudoClasses = [
+    static let proceduralPseudoClasses: [StaticString] = [
         ":has-text(", ":-abp-contains(", ":contains(", ":upward(", ":xpath(", ":matches-css(",
         ":matches-css-before(", ":matches-css-after(", ":nth-ancestor(",
         ":remove(", ":matches-attr(", ":min-text-length(", ":watch-attr(",
         ":if-not(", ":if(", ":matches-path(", ":-abp-has(", ":matches-media(",
     ]
 
-    private static let unimplementedProceduralPseudoClasses = ["others", "matches-property", "-abp-properties"]
+    private static let unimplementedProceduralPseudoClasses: [(name: String, needle: StaticString)] = [
+        ("others", ":others("), ("matches-property", ":matches-property("), ("-abp-properties", ":-abp-properties("),
+    ]
 
     private static func unimplementedProceduralOperator(in selector: some StringProtocol) -> String? {
-        unimplementedProceduralPseudoClasses.first { selector.contains(":\($0)(") }
+        guard selector.utf8Contains(byte: UInt8(ascii: ":")) else { return nil }
+        return unimplementedProceduralPseudoClasses.first { selector.utf8Contains($0.needle) }?.name
     }
 
     static func isProcedural(_ selector: String) -> Bool {
-        proceduralPseudoClasses.contains { selector.contains($0) }
+        selector.utf8Contains(byte: UInt8(ascii: ":")) && proceduralPseudoClasses.contains { selector.utf8Contains($0) }
     }
 
     /// `:-abp-has(` is standard `:has(` (supported natively since Safari 15.4).
     static func normalizeSelector(_ selector: String) -> String {
-        selector.replacingOccurrences(of: ":-abp-has(", with: ":has(")
+        selector.utf8Contains(":-abp-has(") ? selector.replacingOccurrences(of: ":-abp-has(", with: ":has(") : selector
     }
 
     static func containsUnsafeCSS(_ css: String) -> Bool {
@@ -228,9 +241,14 @@ public struct RuleParser: Sendable {
     ]
 
     private static func optionName(_ option: Substring) -> String {
-        var name = option.split(separator: "=", maxSplits: 1).first.map(String.init) ?? ""
+        var name = option.hasPrefix("=")
+            ? option.split(separator: "=", maxSplits: 1).first ?? ""  // `split` skips the empty name
+            : option.utf8.firstIndex(of: UInt8(ascii: "=")).map { option[..<$0] } ?? option
         if name.hasPrefix("~") { name.removeFirst() }
-        return name.lowercased()
+        if name.utf8.contains(where: { (UInt8(ascii: "A")...UInt8(ascii: "Z")).contains($0) || $0 >= 0x80 }) {
+            return name.lowercased()
+        }
+        return String(name)
     }
 
     private static func looksLikeOptions(_ text: Substring) -> Bool {
@@ -244,12 +262,19 @@ public struct RuleParser: Sendable {
     /// Splits `pattern$options` at the last `$` that is followed by a valid options list.
     static func splitOptions(_ text: Substring) -> (Substring, Substring?) {
         var searchEnd = text.endIndex
-        while let dollar = text[..<searchEnd].lastIndex(of: "$") {
+        while let dollar = text.utf8[..<searchEnd].lastIndex(of: UInt8(ascii: "$")) {
             let options = text[text.index(after: dollar)...]
             if looksLikeOptions(options) { return (text[..<dollar], options) }
             searchEnd = dollar
         }
         return (text, nil)
+    }
+
+    private static func containsWhitespace(_ text: String) -> Bool {
+        if text.isASCIIOnly {
+            return text.utf8.contains { $0 == UInt8(ascii: " ") || (0x09...0x0D).contains($0) }
+        }
+        return text.contains(where: \.isWhitespace)
     }
 
     private func parseNetwork(_ line: String) -> ParsedRule {
@@ -260,8 +285,8 @@ public struct RuleParser: Sendable {
 
         var rule = NetworkRule(pattern: String(patternPart))
         rule.isException = isException
-        if rule.pattern.contains(where: { $0.isWhitespace }) { return .unsupported(reason: "whitespace in pattern") }
-        if rule.pattern.count >= 2, rule.pattern.hasPrefix("/"), rule.pattern.hasSuffix("/") {
+        if Self.containsWhitespace(rule.pattern) { return .unsupported(reason: "whitespace in pattern") }
+        if rule.pattern.utf8.count >= 2, rule.pattern.hasPrefix("/"), rule.pattern.hasSuffix("/") {
             rule.isRegex = true
             rule.pattern = String(rule.pattern.dropFirst().dropLast())
         }

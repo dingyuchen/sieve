@@ -247,19 +247,20 @@ public struct SafariConverter: Sendable {
     /// Cheap structural check: balanced brackets / parentheses / quotes, ASCII-safe.
     static func isPlausibleSelector(_ selector: String) -> Bool {
         var parens = 0, brackets = 0
-        var quote: Character? = nil
+        var quote: UInt8? = nil
         var escaped = false
-        for c in selector {
+        for c in selector.utf8 {
+            // Skips the escaped character's first byte; the rest of a multi-byte one is never special.
             if escaped { escaped = false; continue }
-            if c == "\\" { escaped = true; continue }
+            if c == UInt8(ascii: "\\") { escaped = true; continue }
             if let q = quote { if c == q { quote = nil }; continue }
             switch c {
-            case "\"", "'": quote = c
-            case "(": parens += 1
-            case ")": parens -= 1; if parens < 0 { return false }
-            case "[": brackets += 1
-            case "]": brackets -= 1; if brackets < 0 { return false }
-            case "{", "}", ";": return false
+            case UInt8(ascii: "\""), UInt8(ascii: "'"): quote = c
+            case UInt8(ascii: "("): parens += 1
+            case UInt8(ascii: ")"): parens -= 1; if parens < 0 { return false }
+            case UInt8(ascii: "["): brackets += 1
+            case UInt8(ascii: "]"): brackets -= 1; if brackets < 0 { return false }
+            case UInt8(ascii: "{"), UInt8(ascii: "}"), UInt8(ascii: ";"): return false
             default: break
             }
         }

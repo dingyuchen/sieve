@@ -7,21 +7,28 @@ public enum SafariRegex {
     public static let domainAnchor = "^[^:]+://+([^/]+\\.)?"
     /// Any character ABP treats as a separator (`^`).
     public static let separator = "[^a-zA-Z0-9_.%-]"
+    private static let separatorOrEnd = Array("(\(separator).*)?$".utf8)
 
     public static func fromPattern(_ pattern: String) -> String? {
-        guard pattern.allSatisfy(\.isASCII) else { return nil }
-        var s = Substring(pattern)
-        var out = ""
+        guard pattern.isASCIIOnly else { return nil }
+        // ASCII only from here, so bytes and Characters are the same thing.
+        var s = Array(pattern.utf8)[...]
+        var out: [UInt8] = []
+        out.reserveCapacity(s.count + 48)
         var anchoredEnd = false
+        func hasSuffix(_ suffix: StaticString) -> Bool {
+            out.count >= suffix.utf8CodeUnitCount
+                && out.suffix(suffix.utf8CodeUnitCount).elementsEqual(UnsafeBufferPointer(start: suffix.utf8Start, count: suffix.utf8CodeUnitCount))
+        }
 
-        if s.hasPrefix("||") {
-            out = domainAnchor
+        if s.starts(with: "||".utf8) {
+            out.append(contentsOf: domainAnchor.utf8)
             s = s.dropFirst(2)
-        } else if s.hasPrefix("|") {
-            out = "^"
+        } else if s.first == UInt8(ascii: "|") {
+            out.append(UInt8(ascii: "^"))
             s = s.dropFirst()
         }
-        if s.hasSuffix("|") {
+        if s.last == UInt8(ascii: "|") {
             anchoredEnd = true
             s = s.dropLast()
         }
@@ -29,53 +36,60 @@ public enum SafariRegex {
         var idx = s.startIndex
         while idx < s.endIndex {
             let c = s[idx]
-            let isLast = s.index(after: idx) == s.endIndex
+            let isLast = idx + 1 == s.endIndex
             switch c {
-            case "*":
-                if !out.hasSuffix(".*") { out += ".*" }
-            case "^":
+            case UInt8(ascii: "*"):
+                if !hasSuffix(".*") { out.append(contentsOf: ".*".utf8) }
+            case UInt8(ascii: "^"):
                 if isLast && !anchoredEnd {
                     // Separator or end of the URL. Alternation is unavailable, so use an optional group.
-                    out += "(\(separator).*)?$"
+                    out.append(contentsOf: separatorOrEnd)
                     anchoredEnd = true
                     idx = s.endIndex
                     continue
                 }
-                out += separator
-            case ".", "+", "?", "{", "}", "(", ")", "[", "]", "\\", "/", "$", "|":
-                out += "\\" + String(c)
+                out.append(contentsOf: separator.utf8)
+            case UInt8(ascii: "."), UInt8(ascii: "+"), UInt8(ascii: "?"), UInt8(ascii: "{"), UInt8(ascii: "}"),
+                 UInt8(ascii: "("), UInt8(ascii: ")"), UInt8(ascii: "["), UInt8(ascii: "]"), UInt8(ascii: "\\"),
+                 UInt8(ascii: "/"), UInt8(ascii: "$"), UInt8(ascii: "|"):
+                out.append(UInt8(ascii: "\\"))
+                out.append(c)
             default:
                 out.append(c)
             }
-            idx = s.index(after: idx)
+            idx += 1
         }
-        if anchoredEnd && !out.hasSuffix("$") { out += "$" }
-        if out.hasPrefix(".*") { out.removeFirst(2) }
-        if out.hasSuffix(".*") { out.removeLast(2) }
-        return out.isEmpty ? ".*" : out
+        if anchoredEnd && !hasSuffix("$") { out.append(UInt8(ascii: "$")) }
+        if out.starts(with: ".*".utf8) { out.removeFirst(2) }
+        if hasSuffix(".*") { out.removeLast(2) }
+        return out.isEmpty ? ".*" : String(decoding: out, as: UTF8.self)
     }
 
     /// Returns the regex unchanged if WebKit can compile it, otherwise nil.
     public static func validateRegex(_ regex: String) -> String? {
-        guard !regex.isEmpty, regex.allSatisfy(\.isASCII) else { return nil }
+        guard !regex.isEmpty, regex.isASCIIOnly else { return nil }
         var escaped = false
         var inClass = false
-        var previous: Character? = nil
-        for c in regex {
+        var previous: UInt8? = nil
+        for c in regex.utf8 {
             if escaped {
                 // Shorthand classes (\d, \w, \s, \b ...) and back-references are not supported.
-                if c.isLetter || c.isNumber { return nil }
+                switch c {
+                case UInt8(ascii: "a")...UInt8(ascii: "z"), UInt8(ascii: "A")...UInt8(ascii: "Z"), UInt8(ascii: "0")...UInt8(ascii: "9"):
+                    return nil
+                default: break
+                }
                 escaped = false
                 previous = c
                 continue
             }
             switch c {
-            case "\\": escaped = true
-            case "[": inClass = true
-            case "]": inClass = false
-            case "|" where !inClass: return nil
-            case "{" where !inClass, "}" where !inClass: return nil
-            case "?" where previous == "(": return nil  // lookarounds / non-capturing groups
+            case UInt8(ascii: "\\"): escaped = true
+            case UInt8(ascii: "["): inClass = true
+            case UInt8(ascii: "]"): inClass = false
+            case UInt8(ascii: "|") where !inClass: return nil
+            case UInt8(ascii: "{") where !inClass, UInt8(ascii: "}") where !inClass: return nil
+            case UInt8(ascii: "?") where previous == UInt8(ascii: "("): return nil  // lookarounds / non-capturing groups
             default: break
             }
             previous = c

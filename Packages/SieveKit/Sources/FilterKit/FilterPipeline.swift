@@ -80,9 +80,9 @@ public struct FilterPipeline: Sendable {
         for source in sources {
             let parser = RuleParser(trusted: source.trusted)
             source.text.forEachLine { lineSub in
-                let line = String(lineSub)
+                let line = lineSub.trimmingWhitespace()
                 stats.totalLines += 1
-                if !badfilters.isEmpty, badfilters.contains(line.trimmingCharacters(in: .whitespaces)) {
+                if !badfilters.isEmpty, badfilters.contains(line) {
                     stats.badfiltered += 1
                     return
                 }
@@ -143,8 +143,9 @@ public struct FilterPipeline: Sendable {
         var result = Set<String>()
         for source in sources where source.text.contains("badfilter") {
             source.text.forEachLine { raw in
-                let line = raw.trimmingCharacters(in: .whitespaces)
-                guard line.contains("badfilter"), let dollar = line.lastIndex(of: "$") else { return }
+                guard raw.utf8Contains("badfilter") else { return }
+                let line = raw.trimmingWhitespace()
+                guard let dollar = line.lastIndex(of: "$") else { return }
                 let options = line[line.index(after: dollar)...].split(separator: ",")
                 guard options.contains("badfilter") else { return }
                 let remaining = options.filter { $0 != "badfilter" }
