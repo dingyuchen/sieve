@@ -20,7 +20,7 @@ public struct DownloadRecord: Codable, Equatable, Sendable {
     public var lastError: String?
     // Separates a failed repair from a failed refresh of previously valid text.
     var lastAttemptWasCacheRepair: Bool?
-    var wasEnabledLegacyDNSList: Bool?
+    var lastAttemptURL: URL?
 
     public init(sha256: String? = nil, etag: String? = nil, lastModified: String? = nil,
                 date: Date? = nil, lastAttempt: Date? = nil, lastError: String? = nil, sourceURL: URL? = nil) {
@@ -61,37 +61,30 @@ public struct DownloadsStore: Sendable {
     public init(paths: SharedPaths = .current) { self.paths = paths }
 
     public func load() -> [String: DownloadRecord] {
-        (try? Coordinated.read(paths.downloads) { try JSONFile.read([String: DownloadRecord].self, from: $0) }) ?? [:]
+        (try? read { $0 }) ?? [:]
+    }
+
+    func read<T>(_ body: ([String: DownloadRecord]) throws -> T) throws -> T {
+        try Coordinated.read(paths.downloads) { url in
+            let records = (try? JSONFile.read([String: DownloadRecord].self, from: url)) ?? [:]
+            return try body(records)
+        }
     }
 
     public func update(_ body: (inout [String: DownloadRecord]) -> Void) throws {
-        try Coordinated.write(paths.downloads) { url in
-            var records = (try? JSONFile.read([String: DownloadRecord].self, from: url)) ?? [:]
+        try commit { records in
             body(&records)
-            try JSONFile.write(records, to: url)
+            return []
         }
     }
 
-    func migrateLegacySources(_ legacy: [(config: FilterListConfig, wasDNS: Bool)], current: [FilterListConfig]) throws {
-        guard !legacy.isEmpty else { return }
-        let previous = load()
-        let urls = Dictionary(current.map { ($0.id, $0.url) }, uniquingKeysWith: { first, _ in first })
-        let candidates = legacy.filter { list, wasDNS in
-            guard let record = previous[list.id], record.sourceURL == nil, record.sha256 != nil else { return false }
-            return urls[list.id] == list.url || (wasDNS && list.enabled && record.wasEnabledLegacyDNSList != true)
-        }
-        guard !candidates.isEmpty else { return }
-        try update { records in
-            for (list, wasDNS) in candidates {
-                guard var record = records[list.id], record.sourceURL == nil, let hash = record.sha256 else { continue }
-                // Older builds lack list membership. Retain the old DNS selection as a fallback.
-                if wasDNS, list.enabled { record.wasEnabledLegacyDNSList = true }
-                if urls[list.id] == list.url,
-                   let data = try? Data(contentsOf: paths.listText(id: list.id)), Digest.sha256(data) == hash {
-                    record.sourceURL = list.url
-                }
-                records[list.id] = record
-            }
+    /// Removes superseded text only after the replacement record is durable.
+    func commit(_ body: (inout [String: DownloadRecord]) throws -> [URL]) throws {
+        try Coordinated.write(paths.downloads) { url in
+            var records = (try? JSONFile.read([String: DownloadRecord].self, from: url)) ?? [:]
+            let superseded = try body(&records)
+            try JSONFile.write(records, to: url)
+            for file in superseded { try? FileManager.default.removeItem(at: file) }
         }
     }
 }
@@ -138,12 +131,12 @@ public struct BuildRecord: Codable, Equatable, Sendable {
 }
 
 public enum BuildInputs {
-    private static let compilerVersion = 5
+    private static let compilerVersion = 6
 
     public static func fingerprint(settings: SieveSettings, downloads: [String: DownloadRecord]) -> String {
         var listDigests: [String: String] = [:]
         for list in settings.lists where list.enabled {
-            listDigests[list.id] = downloads[list.id]?.matching(list)?.sha256
+            listDigests[list.id] = downloads[list.id]?.sha256
         }
         return fingerprint(settings: settings, listDigests: listDigests)
     }
