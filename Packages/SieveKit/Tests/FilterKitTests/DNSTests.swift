@@ -355,3 +355,46 @@ extension DNSPacketTests {
         }
     }
 }
+
+final class DoHTransportTests: XCTestCase {
+    func testPrewarmUsesDoHOnStartAndUpstreamChange() {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [WarmupURLProtocol.self]
+        let initial = URL(string: "https://first.example/dns-query")!
+        let changed = URL(string: "https://second.example/dns-query")!
+        let startup = expectation(description: "startup warmup")
+        let upstreamChange = expectation(description: "upstream change warmup")
+
+        WarmupURLProtocol.onRequest = { request in
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/dns-message")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "application/dns-message")
+            switch request.url {
+            case initial: startup.fulfill()
+            case changed: upstreamChange.fulfill()
+            default: XCTFail("Unexpected warmup URL: \(String(describing: request.url))")
+            }
+        }
+        defer { WarmupURLProtocol.onRequest = nil }
+
+        let transport = DoHTransport(upstream: initial, prewarm: true, configuration: configuration)
+        defer { transport.invalidateAndCancel() }
+        wait(for: [startup], timeout: 2)
+        transport.upstream = changed
+        wait(for: [upstreamChange], timeout: 2)
+    }
+}
+
+private final class WarmupURLProtocol: URLProtocol {
+    static var onRequest: ((URLRequest) -> Void)?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.onRequest?(request)
+        client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
+    }
+
+    override func stopLoading() {}
+}

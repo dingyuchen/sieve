@@ -30,6 +30,8 @@ private struct DNSReport: Encodable {
     let realUpstream: URL?
     let real: DNSReplayReport?
     let realSecondPass: DNSReplayReport?
+    let realCold: [String: [DNSColdRound]]?
+    let realWarmLeadMS: Int?
 }
 
 func benchmarkDNS(_ args: Arguments) throws {
@@ -41,6 +43,20 @@ func benchmarkDNS(_ args: Arguments) throws {
         throw BenchError("--ttl-s needs a nonnegative 32-bit integer")
     }
     let realCount = try args.int("real-queries", default: 300)
+    let realRounds = try args.int("real-rounds", default: 5)
+    let realWarmLeadMS = try args.int("real-warm-lead-ms", default: 100)
+    guard realWarmLeadMS >= 0 else { throw BenchError("--real-warm-lead-ms must be nonnegative") }
+    let variantNames = (args.one("transport") ?? "baseline,warm,h3,single,lean,warm-h3")
+        .split(separator: ",", omittingEmptySubsequences: false)
+    let variants = try variantNames.map { name in
+        guard let variant = DNSColdVariant(rawValue: String(name)) else {
+            throw BenchError("unknown --transport variant: \(name)")
+        }
+        return variant
+    }
+    guard realCount > 0, realRounds > 0, Set(variants).count == variants.count else {
+        throw BenchError("--real-queries and --real-rounds must be positive and --transport variants must be unique")
+    }
     guard queryCount > 0, iterations > 0 else { throw BenchError("--queries and --iterations must be positive") }
     guard let rtt = Double(args.one("rtt-ms") ?? "25"), rtt.isFinite, rtt >= 0 else {
         throw BenchError("--rtt-ms needs a finite nonnegative number")
@@ -123,10 +139,162 @@ func benchmarkDNS(_ args: Arguments) throws {
         return (first, second)
     }
 
+    let realCold = try upstream.map {
+        try benchmarkColdDNS(upstream: $0, rounds: realRounds, variants: variants, leadMS: realWarmLeadMS, queue: queue,
+                         blocklist: blocklist, allowlist: allowlist)
+    }
+
     try write(DNSReport(blockedDomains: blocklist.blockedCount, queries: queryCount, blockedQueries: blocked.count,
                         localNSPerQuery: local, simulatedRTTMS: rtt, simulatedTTLS: ttl, simulated: simulated,
                         simulatedCold: simulatedCold, simulatedExpired: simulatedExpired, simulatedBurst: simulatedBurst,
-                        realUpstream: upstream, real: real?.0, realSecondPass: real?.1), to: args.one("out"))
+                        realUpstream: upstream, real: real?.0, realSecondPass: real?.1, realCold: realCold,
+                        realWarmLeadMS: upstream.map { _ in realWarmLeadMS }), to: args.one("out"))
+}
+
+private enum DNSColdVariant: String {
+    case baseline, warm, h3, single, lean
+    case warmH3 = "warm-h3"
+
+    var warmsConnection: Bool { self == .warm || self == .warmH3 }
+    var racesHTTP3: Bool { self == .h3 || self == .warmH3 }
+}
+
+private struct DNSColdRound: Encodable {
+    let first: DNSReplayReport
+    let rest: DNSReplayReport
+    let metrics: [DNSConnectionMetric]
+}
+
+private struct DNSConnectionMetric: Encodable {
+    let protocolName: String
+    let reused: Bool
+    let handshake: Bool
+    let warmup: Bool
+}
+
+private final class DNSMetrics: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var collected: [DNSConnectionMetric] = []
+
+    var snapshot: [DNSConnectionMetric] {
+        lock.lock()
+        defer { lock.unlock() }
+        return collected
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        lock.lock()
+        defer { lock.unlock() }
+        for transaction in metrics.transactionMetrics {
+            guard let protocolName = transaction.networkProtocolName else { continue }
+            collected.append(DNSConnectionMetric(protocolName: protocolName,
+                                                 reused: transaction.isReusedConnection,
+                                                 handshake: transaction.secureConnectionStartDate != nil,
+                                                 warmup: task.taskDescription == "warmup"))
+        }
+    }
+}
+
+/// Mirrors the production baseline so the benchmark can also build against earlier versions of FilterKit.
+private final class DNSColdTransport: DNSTransport {
+    let metrics = DNSMetrics()
+    private let session: URLSession
+    private let upstream: URL
+    private let variant: DNSColdVariant
+    private let template: URLRequest
+
+    init(upstream: URL, variant: DNSColdVariant) {
+        self.upstream = upstream
+        self.variant = variant
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 5
+        configuration.httpMaximumConnectionsPerHost = variant == .single ? 1 : 4
+        configuration.waitsForConnectivity = false
+        if variant == .lean {
+            configuration.urlCache = nil
+            configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+            configuration.httpCookieStorage = nil
+            configuration.httpShouldSetCookies = false
+        }
+        template = Self.request(for: upstream, racesHTTP3: variant.racesHTTP3)
+        session = URLSession(configuration: configuration, delegate: metrics, delegateQueue: nil)
+    }
+
+    private static func request(for url: URL, racesHTTP3: Bool) -> URLRequest {
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/dns-message", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/dns-message", forHTTPHeaderField: "Accept")
+        if racesHTTP3 { request.assumesHTTP3Capable = true }
+        return request
+    }
+
+    func send(_ query: Data, completion: @escaping (Data?, Error?) -> Void) {
+        task(for: query, completion: completion).resume()
+    }
+
+    func warmConnection() {
+        let query = queryPayload(index: 0, name: "example.com", type: DNSQuery.typeA)
+        let task = task(for: Data(query)) { _, _ in }
+        task.taskDescription = "warmup"
+        task.resume()
+    }
+
+    private func task(for query: Data, completion: @escaping (Data?, Error?) -> Void) -> URLSessionDataTask {
+        var request = variant == .lean ? template : Self.request(for: upstream, racesHTTP3: variant.racesHTTP3)
+        request.httpBody = query
+        return session.dataTask(with: request) { data, response, error in
+            let ok = (response as? HTTPURLResponse)?.statusCode == 200
+            completion(ok ? data : nil, error)
+        }
+    }
+
+    func invalidateAndCancel() { session.invalidateAndCancel() }
+}
+
+private func benchmarkColdDNS(upstream: URL, rounds: Int, variants: [DNSColdVariant], leadMS: Int, queue: DispatchQueue,
+                              blocklist: DNSBlocklist, allowlist: Set<String>) throws -> [String: [DNSColdRound]] {
+    let domains = popularDomains.split(whereSeparator: \.isWhitespace).map(String.init)
+    let names = ["", "www."].flatMap { prefix in domains.map { prefix + $0 } }
+    let packets = names.filter { name in
+        !blocklist.isBlocked(name) || allowlist.contains(where: { Domain.host(name, isOrIsSubdomainOf: $0) })
+    }.prefix(150).enumerated().map { index, name in
+        queryPacket(index: index, name: name, type: DNSQuery.typeA, ipv6: false)
+    }
+    guard packets.count >= 2 else { throw BenchError("real-cold needs at least two non-blocked names") }
+    let rest = Array(packets.dropFirst())
+    var results: [String: [DNSColdRound]] = [:]
+    log("  real-cold: \(rounds) rounds/variant, \(packets.count) distinct queries/round, \(leadMS) ms startup lead")
+    for _ in 0..<rounds {
+        for variant in variants {
+            let transport = DNSColdTransport(upstream: upstream, variant: variant)
+            defer { transport.invalidateAndCancel() }
+            let replay = DNSReplay(queue: queue, blocklist: blocklist, allowlist: allowlist, transport: transport)
+            if variant.warmsConnection { transport.warmConnection() }
+            if leadMS > 0 { Thread.sleep(forTimeInterval: Double(leadMS) / 1_000) }
+            let first = replay.run(packets, count: 1)
+            let remaining = replay.run(rest, count: rest.count)
+            guard first.upstreamSends + remaining.upstreamSends == packets.count else {
+                throw BenchError("real-cold did not forward every query")
+            }
+            results[variant.rawValue, default: []].append(
+                DNSColdRound(first: first, rest: remaining, metrics: transport.metrics.snapshot))
+        }
+    }
+    for variant in variants {
+        let results = results[variant.rawValue, default: []]
+        for (label, reports) in [("first", results.map(\.first)), ("rest", results.map(\.rest))] {
+            DNSReplayReport(upstreamSends: reports.reduce(0) { $0 + $1.upstreamSends },
+                            failures: reports.reduce(0) { $0 + $1.failures },
+                            samplesMS: reports.flatMap(\.samplesMS)).logSummary("real-cold \(variant.rawValue) \(label)")
+        }
+        let metrics = results.flatMap(\.metrics)
+        let protocols = Dictionary(grouping: metrics, by: \.protocolName)
+            .sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value.count)" }.joined(separator: " ")
+        let requests = metrics.filter { !$0.warmup }
+        log("    \(protocols), \(requests.filter(\.reused).count)/\(requests.count) reused network transactions, \(metrics.filter(\.handshake).count) handshakes including warmups")
+    }
+    return results
 }
 
 private struct CannedDNS: DNSTransport {
@@ -320,7 +488,7 @@ private func makeTrace(count: Int, texts: [String], blocklist: DNSBlocklist, all
     }
 }
 
-private func queryPacket(index: Int, name: String, type: UInt16, ipv6: Bool) -> Data {
+private func queryPayload(index: Int, name: String, type: UInt16) -> [UInt8] {
     let id = UInt16(truncatingIfNeeded: index)
     var payload = [UInt8(id >> 8), UInt8(truncatingIfNeeded: id), 1, 0, 0, 1, 0, 0, 0, 0, 0, 0]
     for label in name.split(separator: ".") {
@@ -328,6 +496,11 @@ private func queryPacket(index: Int, name: String, type: UInt16, ipv6: Bool) -> 
         payload.append(contentsOf: label.utf8)
     }
     payload += [0, UInt8(type >> 8), UInt8(truncatingIfNeeded: type), 0, 1]
+    return payload
+}
+
+private func queryPacket(index: Int, name: String, type: UInt16, ipv6: Bool) -> Data {
+    let payload = queryPayload(index: index, name: name, type: type)
     let packet = UDPPacket(family: ipv6 ? .ipv6 : .ipv4,
                            source: ipv6 ? [0xfd] + [UInt8](repeating: 0, count: 14) + [1] : [10, 0, 0, 2],
                            destination: ipv6 ? [0xfd] + [UInt8](repeating: 0, count: 14) + [2] : [198, 18, 0, 2],

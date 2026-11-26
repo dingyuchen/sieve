@@ -29,24 +29,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func startTunnel(options: [String: NSObject]?) async throws {
         queue.sync {
-            let upstream = transport?.upstream ?? DNSUpstream.cloudflare.url
+            // Subscribe before reading settings so a concurrent change triggers a reload.
+            observations = [
+                DarwinNotification.dnsBlocklistChanged.observe { [weak self] in self?.queue.async { self?.reloadBlocklist() } },
+                DarwinNotification.settingsChanged.observe { [weak self] in self?.queue.async { self?.reloadSettings() } },
+            ]
+            let saved = try? SettingsStore().load()
+            let upstream = saved?.dnsUpstream.url ?? transport?.upstream ?? DNSUpstream.cloudflare.url
             let blocklist = handler?.blocklist ?? .empty
-            let allowlist = handler?.allowlist ?? []
-            transport = DoHTransport(upstream: upstream)
+            let allowlist = saved?.allowlistSet ?? handler?.allowlist ?? []
+            transport?.invalidateAndCancel()
+            transport = DoHTransport(upstream: upstream, prewarm: true)
             handler = DNSPacketHandler(queue: queue, blocklist: blocklist, allowlist: allowlist,
                                        transport: transport) { name, error in
                 NSLog("Sieve DNS: upstream failed for \(name): \(error?.localizedDescription ?? "bad response")")
             }
-        }
-
-        // Subscribe first, then read: a change made in between is either in the read or
-        // triggers a reload (exemptions live only in settings, so none may be missed).
-        observations = [
-            DarwinNotification.dnsBlocklistChanged.observe { [weak self] in self?.queue.async { self?.reloadBlocklist() } },
-            DarwinNotification.settingsChanged.observe { [weak self] in self?.queue.async { self?.reloadSettings() } },
-        ]
-        queue.sync {
-            reloadSettings()
             reloadBlocklistIfReplaced()
         }
 
@@ -66,9 +63,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func stopTunnel(with reason: NEProviderStopReason) async {
         statsTimer?.cancel()
-        queue.sync { flushStats() }
-        observations = []
-        transport?.invalidateAndCancel()
+        queue.sync {
+            observations = []
+            flushStats()
+            transport?.invalidateAndCancel()
+        }
     }
 
     // MARK: Configuration
@@ -90,7 +89,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func reloadSettings() {
         // Exemptions live only in settings (not in dns.bin), so a failed read must not drop
         // them: keep the last settings read successfully.
-        guard let settings = try? SettingsStore().load() else { return }
+        guard !observations.isEmpty, let settings = try? SettingsStore().load() else { return }
         handler.allowlist = settings.allowlistSet
         if transport.upstream != settings.dnsUpstream.url {
             transport.upstream = settings.dnsUpstream.url

@@ -72,4 +72,7 @@ $B dns --root /tmp/sieve-lists --real-upstream https://cloudflare-dns.com/dns-qu
 - `simulated-burst` sends 666 groups of three identical questions from different source ports. Each group arrives together to exercise in-flight coalescing.
 - The optional real stage uses the same burst pattern as `simulated` with live DNS-over-HTTPS. It replays 300 queries by default, configurable with `--real-queries`, then replays them again with the same handler and upstream session. Each pass reports separately.
 
+- `real-cold` runs the selected transports in order for each of five rounds (set with `--real-rounds`). Each round uses a fresh session and handler. It measures the first answer on its own, then sends the remaining names in bursts. All 150 queries use distinct non-blocked names. The first query starts 100 ms after transport setup for every variant to model tunnel startup. Use `--real-warm-lead-ms 0` to start the query immediately.
+- Use `--transport baseline,warm` to run a two-variant comparison. The default also includes `h3` (HTTP/3 hint), `single` (one connection per host), `lean` (request template and disabled HTTP cache and cookies) and `warm-h3` (prewarm plus hint). The summary shows negotiated protocols, connection reuse and handshakes from URLSession metrics.
+
 The summary goes to stderr. JSON contains every measured local iteration and replay latency sample, with upstream send and failure counts. Use `--out FILE` to save it, or omit the option to write it to stdout.

@@ -291,16 +291,35 @@ public final class DNSPacketHandler {
 /// RFC 8484 DNS-over-HTTPS using POST and application/dns-message.
 public final class DoHTransport: DNSTransport {
     /// Update on the same serial queue that calls send.
-    public var upstream: URL
+    public var upstream: URL {
+        didSet {
+            if prewarm, upstream != oldValue { warmConnection() }
+        }
+    }
     private let session: URLSession
+    private let prewarm: Bool
 
-    public init(upstream: URL) {
-        self.upstream = upstream
+    public convenience init(upstream: URL, prewarm: Bool = false) {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 5
         configuration.httpMaximumConnectionsPerHost = 4
         configuration.waitsForConnectivity = false
+        self.init(upstream: upstream, prewarm: prewarm, configuration: configuration)
+    }
+
+    init(upstream: URL, prewarm: Bool, configuration: URLSessionConfiguration) {
+        self.upstream = upstream
+        self.prewarm = prewarm
         session = URLSession(configuration: configuration)
+        if prewarm { warmConnection() }
+    }
+
+    private func warmConnection() {
+        // A single example.com A query opens the same connection used by forwarded
+        // queries. Its response is discarded and never enters the handler's cache.
+        let query = Data([0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7]
+                         + Array("example".utf8) + [3] + Array("com".utf8) + [0, 0, 1, 0, 1])
+        send(query) { _, _ in }
     }
 
     public func invalidateAndCancel() {
