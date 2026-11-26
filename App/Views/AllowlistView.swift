@@ -22,10 +22,10 @@ struct AllowlistView: View {
                             .disabled(!Domain.isValidHostname(normalized))
                     }
                 } footer: {
-                    Text("Sieve does not block anything on these sites or their subdomains, in Safari or over DNS. You can also toggle a site from the Sieve Advanced button in Safari's toolbar.")
+                    Text("DNS protection never blocks these domains or their subdomains. Changes take effect while DNS protection is running.")
                 }
                 if !model.settings.allowlist.isEmpty {
-                    Section("Allowed sites") {
+                    Section("Allowed domains") {
                         ForEach(model.settings.allowlist, id: \.self) { Text($0) }
                             .onDelete(perform: model.removeFromAllowlist)
                     }

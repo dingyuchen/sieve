@@ -70,17 +70,16 @@ func benchmarkDNS(_ args: Arguments) throws {
 
     let paths = SharedPaths(root: root)
     let manifest = try Manifest.load(from: root)
-    let texts = try manifest.lists.filter { $0.target == "dns" }.map {
-        String(decoding: try Data(contentsOf: paths.listText(id: $0.id)), as: UTF8.self)
+    let records = DownloadsStore(paths: paths).load()
+    let texts = try manifest.listIDs.sorted().map { id in
+        String(decoding: try Data(contentsOf: cachedListURL(paths: paths, id: id, record: records[id])), as: UTF8.self)
     }
     guard !texts.isEmpty else { throw BenchError("no DNS lists in \(root.path)") }
     var builder = DNSBlocklistBuilder()
     for text in texts { builder.add(listText: text) }
     let blocklist = try DNSBlocklist(data: builder.build())
 
-    var settings = manifest.settings
-    settings.allowlist = ["google.com", "wikipedia.org", "apple.com"]
-    let allowlist = settings.allowlistSet
+    let allowlist = Set(["google.com", "wikipedia.org", "apple.com"].map(Domain.normalize))
     let trace = try makeTrace(count: queryCount, texts: texts, blocklist: blocklist, allowlist: allowlist)
     let packets = trace.map(\.packet)
     let blocked = trace.filter(\.blocked).map(\.packet)

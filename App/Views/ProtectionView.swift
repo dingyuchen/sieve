@@ -1,18 +1,14 @@
-import FilterKit
 import SieveShared
 import SwiftUI
 
 struct ProtectionView: View {
     @EnvironmentObject private var model: AppModel
-    @StateObject private var safariSettingsLauncher = SafariSettingsLauncher()
 
     var body: some View {
         NavigationStack {
             List {
-                safariSection
-                advancedSection
                 DNSSection(tunnel: model.tunnel)
-                rulesSection
+                filterStatusSection
                 statusSection
             }
             .navigationTitle("Sieve")
@@ -29,30 +25,19 @@ struct ProtectionView: View {
             .safeAreaInset(edge: .bottom) { UpdateStatusBar() }
             .animation(.default, value: model.progress)
         }
-        .safariSettingsLauncher(safariSettingsLauncher)
     }
 
     // MARK: Sections
 
     @ViewBuilder
     private var statusSection: some View {
-        let failedShards = BlockerShard.allCases.filter { model.safari[$0]?.lastError != nil }
-        let rejectedShards = BlockerShard.allCases.filter { model.safari[$0]?.rejected != nil }
-        if model.settingsIssue != nil || model.buildError != nil || !failedShards.isEmpty || !rejectedShards.isEmpty {
+        if model.settingsIssue != nil || model.buildError != nil {
             Section {
                 if let issue = model.settingsIssue {
                     statusLabel(settingsMessage(for: issue))
                 }
                 if let error = model.buildError {
-                    statusLabel("Conversion failed: \(error)")
-                }
-                ForEach(rejectedShards, id: \.self) { shard in
-                    if let rejection = model.safari[shard]?.rejected {
-                        statusLabel("Safari rejected the new \(shard.displayName) rules and kept the previous ones: \(rejection)")
-                    }
-                }
-                if !failedShards.isEmpty {
-                    statusLabel("Safari could not load: \(failedShards.map(\.displayName).joined(separator: ", "))")
+                    statusLabel("DNS blocklist build failed: \(error)")
                 }
             }
         }
@@ -78,79 +63,11 @@ struct ProtectionView: View {
         }
     }
 
-    private var safariSection: some View {
-        Section {
-            HStack(spacing: 14) {
-                StatusIcon(active: model.enabledBlockerCount == BlockerShard.allCases.count, symbol: "safari")
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Safari content blockers").font(.headline)
-                    Text("\(model.enabledBlockerCount) of \(BlockerShard.allCases.count) enabled")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            ForEach(BlockerShard.allCases, id: \.self) { shard in
-                HStack {
-                    Text(shard.displayName)
-                    Spacer()
-                    Image(systemName: model.blockerEnabled[shard] == true ? "checkmark.circle.fill" : "circle")
-                        .foregroundStyle(model.blockerEnabled[shard] == true ? Color.accentColor : Color.secondary)
-                }
-            }
-            if model.enabledBlockerCount < BlockerShard.allCases.count {
-                SafariSettingsButton(
-                    target: .contentBlockers,
-                    identifiers: BlockerShard.allCases
-                        .filter { model.blockerEnabled[$0] != true }
-                        .map(AppGroup.contentBlockerIdentifier)
-                )
-            }
-        } footer: {
-            if model.enabledBlockerCount < BlockerShard.allCases.count {
-                Text("Turn on every \"Sieve\" blocker in Settings → Apps → Safari → Extensions. Safari limits each blocker to 150,000 rules, so Sieve splits its filters across five.")
-            }
-        }
-    }
-
-    private var advancedSection: some View {
-        Section {
-            HStack(spacing: 14) {
-                StatusIcon(active: true, symbol: "wand.and.stars")
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Advanced protection").font(.headline)
-                    Text("\(model.build?.advancedRuleCount ?? 0) scriptlet & cosmetic rules")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            if !model.advancedProtectionConfigured {
-                SafariSettingsButton(target: .advanced, identifiers: [AppGroup.webExtensionIdentifier])
-            }
-        } footer: {
-            if model.advancedProtectionConfigured {
-                if #available(iOS 18, *) {
-                    Text("To review website access, go to Settings → Apps → Safari → Extensions.")
-                } else {
-                    Text("To review website access, go to Settings → Safari → Extensions.")
-                }
-                Text("Sieve Advanced runs rules such as YouTube ad scriptlets. Use the Safari toolbar to turn Sieve off for a site.")
-            } else {
-                Text("Enable \"Sieve Advanced\" in Settings → Apps → Safari → Extensions and allow it on all websites. It runs rules that content blockers cannot express, such as YouTube ad scriptlets. Use its toolbar button to turn Sieve off for a site.")
-            }
-        }
-    }
-
-    private var rulesSection: some View {
-        Section("Rules") {
+    private var filterStatusSection: some View {
+        Section("Filter lists") {
             if let build = model.build {
-                ForEach(BlockerShard.allCases, id: \.self) { shard in
-                    LabeledContent(shard.displayName, value: (build.ruleCounts[shard.rawValue] ?? 0).formatted())
-                }
                 LabeledContent("DNS domains", value: build.dnsDomainCount.formatted())
-                LabeledContent("Unsupported (skipped)", value: build.unsupportedCount.formatted())
-                if build.truncatedCount > 0 {
-                    LabeledContent("Over Safari's limit (skipped)", value: build.truncatedCount.formatted())
-                }
+                    .accessibilityIdentifier("dns-domain-count")
                 LabeledContent("Last updated", value: build.date.formatted(date: .abbreviated, time: .shortened))
             } else {
                 Text("Filters have not been downloaded yet.").foregroundStyle(.secondary)
@@ -209,6 +126,7 @@ private struct DNSSection: View {
             }
         } footer: {
             Text("Blocks ad and tracker domains in all apps using a local VPN that only handles DNS. Nothing leaves your device except encrypted DNS queries to the resolver you choose. Domain-level only: it cannot remove ads served from the same domain as content.")
+            Text("For Safari ad blocking, use uBlock Origin Lite.")
         }
     }
 }

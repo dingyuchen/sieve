@@ -25,11 +25,8 @@ struct UpdateStatusBar: View {
         let progress = model.progress
         if progress.phase != .idle {
             HStack(spacing: 10) {
-                if progress.total > 0 {
-                    ProgressView(value: Double(progress.completed), total: Double(progress.total))
-                } else {
-                    ProgressView()
-                }
+                // The engine reports phases, not per-list completion, so a determinate bar would sit at 0%.
+                ProgressView()
                 Text(message(for: progress)).font(.footnote)
             }
             .padding(.vertical, 10)
@@ -44,10 +41,7 @@ struct UpdateStatusBar: View {
         switch progress.phase {
         case .idle: return ""
         case .downloading: return "Downloading filter lists…"
-        case .building: return "Converting rules…"
-        case .reloading:
-            let current = min(progress.completed + 1, progress.total)
-            return "Updating Safari (\(current)/\(progress.total))…"
+        case .building: return "Building DNS blocklist…"
         }
     }
 }

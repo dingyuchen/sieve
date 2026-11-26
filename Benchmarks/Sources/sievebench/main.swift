@@ -1,12 +1,11 @@
 import Foundation
 
-// Benchmarks downloading and compiling filter lists with SieveKit's own code paths.
+// Benchmarks downloading lists and building the DNS blocklist with SieveKit's own code paths.
 //
 //   sievebench download --root DIR [--lists default|all|ID,...] [--retries N] [--out FILE]
 //       Fetch lists into DIR (laid out like the App Group container) and time each one.
-//   sievebench compile --root DIR [--iterations N] [--warmup N] [--webkit-iterations N] [--out FILE]
-//       Time conversion, DNS build and a full update over DIR's lists, then WebKit
-//       compilation of the resulting shards (slow: --webkit-iterations 0 skips it).
+//   sievebench compile --root DIR [--iterations N] [--warmup N] [--out FILE]
+//       Time building the DNS blocklist from the downloaded lists.
 //   sievebench dns --root DIR [--queries N] [--iterations N] [--warmup N] [--rtt-ms MS] [--ttl-s SECONDS]
 //                 [--real-upstream URL] [--real-queries N] [--real-rounds N] [--real-warm-lead-ms N] [--transport baseline,warm] [--out FILE]
 //       Time DNS packet handling with local, simulated and optional live upstream replies.
@@ -79,13 +78,11 @@ do {
 
     case "compile":
         let root = URL(fileURLWithPath: try args.required("root"))
-        let report = try await compile(root: root, iterations: max(1, try args.int("iterations", default: 5)),
-                                       warmup: try args.int("warmup", default: 1),
-                                       webkitIterations: try args.int("webkit-iterations", default: 1))
-        for stage in Stage.allCases {
-            guard let samples = report.samples[stage.rawValue] else { continue }
-            log(String(format: "  %@: mean %.3fs ± %.3fs (p99 %.3fs)", stage.rawValue, mean(samples), standardDeviation(samples), percentile(samples, 99)))
-        }
+        let report = try compile(root: root, iterations: max(1, try args.int("iterations", default: 5)),
+                                 warmup: try args.int("warmup", default: 1))
+        let samples = report.samples
+        log(String(format: "  DNS build: mean %.3fs ± %.3fs (p99 %.3fs)",
+                   mean(samples), standardDeviation(samples), percentile(samples, 99)))
         log(String(format: "  peak memory %.1f MB", Double(report.peakMemoryBytes) / 1_048_576))
         try write(report, to: args.one("out"))
 

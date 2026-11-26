@@ -1,6 +1,6 @@
 name: Benchmark
 
-# Times downloading and compiling the default filter lists on the PR's head and on its
+# Times downloading the default filter lists and building the DNS blocklist on the PR's head and on its
 # base branch, then posts the comparison as a PR comment (and the job summary).
 # See Benchmarks/README.md.
 
@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Measured iterations per round for every stage but WebKit. Two rounds per side.
+  # Measured DNS builds per round. Two rounds per side.
   ITERATIONS: 4
 
 jobs:
@@ -59,9 +59,7 @@ jobs:
 
       # Rounds alternate between base and head, and the second round runs them in the
       # opposite order, so slow periods on the runner (or a faster second run) hit both sides.
-      # WebKit takes minutes per compile, so it runs once per side, in the first round; the
-      # report shows its change as a direction only.
-      - name: Compile lists
+      - name: Build DNS blocklist
         id: compile
         env:
           BASE_OK: ${{ steps.base.outcome == 'success' }}
@@ -69,17 +67,15 @@ jobs:
           mkdir -p "$RUNNER_TEMP/results"
           base_ok=$BASE_OK
           for round in 1 2; do
-            webkit=$([ "$round" = 1 ] && echo 1 || echo 0)
             order=$([ "$round" = 1 ] && echo "base head" || echo "head base")
             for side in $order; do
               if [ "$side" = base ] && [ "$base_ok" != true ]; then continue; fi
               echo "::group::$side, round $round"
               if ! "$side/Benchmarks/.build/release/sievebench" compile \
                 --root "$RUNNER_TEMP/lists" \
-                --iterations "$ITERATIONS" --webkit-iterations "$webkit" \
+                --iterations "$ITERATIONS" \
                 --out "$RUNNER_TEMP/results/$side-$round.json"; then
                 [ "$side" = head ] && exit 1
-                # E.g. a list targets a shard the base branch doesn't have.
                 echo "::warning::The benchmark failed on the base branch, so only the PR is reported."
                 base_ok=false
                 rm -f "$RUNNER_TEMP"/results/base-*.json
