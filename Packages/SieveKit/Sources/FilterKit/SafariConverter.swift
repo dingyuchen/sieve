@@ -50,18 +50,19 @@ public struct SafariConverter: Sendable {
         self.selectorsPerRule = selectorsPerRule
     }
 
-    /// Exception rules in Safari's format. They are the same in every shard, so they are
-    /// converted once and passed to `convert` for each shard.
-    public struct ConvertedExceptions: Sendable {
+    /// The exceptions together with their Safari rules. Every shard gets the same exceptions,
+    /// so a build converts them once with `prepare` and passes the result to each shard.
+    struct PreparedExceptions: Sendable {
+        let global: GlobalExceptions
         var network: [ContentBlockerRule] = []
         var cosmetic: [ContentBlockerRule] = []
         var document: [ContentBlockerRule] = []
         /// Exceptions Safari can't express.
-        public var skipped = 0
+        var skipped = 0
     }
 
-    public func convertExceptions(_ exceptions: GlobalExceptions) -> ConvertedExceptions {
-        var result = ConvertedExceptions()
+    func prepare(_ exceptions: GlobalExceptions) -> PreparedExceptions {
+        var result = PreparedExceptions(global: exceptions)
         for rule in exceptions.network {
             let scope = rule.exceptionScope
             if scope.isSuperset(of: .document) {
@@ -79,31 +80,26 @@ public struct SafariConverter: Sendable {
     }
 
     public func convert(network: [NetworkRule], cosmetic: [CosmeticRule], exceptions: GlobalExceptions) -> SafariConversionResult {
-        convert(network: network, cosmetic: cosmetic, exceptions: exceptions, converted: convertExceptions(exceptions))
+        convert(network: network, cosmetic: cosmetic, exceptions: prepare(exceptions))
     }
 
-    /// `converted` must come from `convertExceptions(exceptions)`.
-    public func convert(network: [NetworkRule], cosmetic: [CosmeticRule], exceptions: GlobalExceptions,
-                        converted: ConvertedExceptions) -> SafariConversionResult {
-        var skipped = converted.skipped
+    func convert(network: [NetworkRule], cosmetic: [CosmeticRule], exceptions: PreparedExceptions) -> SafariConversionResult {
+        var skipped = exceptions.skipped
         var blocks: [ContentBlockerRule] = []
         var importantBlocks: [ContentBlockerRule] = []
-        let networkExceptions = converted.network
-        let cosmeticExceptions = converted.cosmetic
-        let documentExceptions = converted.document
+        let networkExceptions = exceptions.network
+        let cosmeticExceptions = exceptions.cosmetic
+        let documentExceptions = exceptions.document
 
         // Each rule converts on its own, so large shards convert in parallel pieces.
         let blocking = network.filter { !$0.isException }
-        let pieceSize = 8192
-        let pieces = concurrentMap((blocking.count + pieceSize - 1) / pieceSize) { piece in
-            blocking[(piece * pieceSize)..<min(blocking.count, (piece + 1) * pieceSize)].map(convertNetwork)
-        }
-        for (rule, converted) in zip(blocking, pieces.joined()) {
-            guard let converted else { skipped += 1; continue }
-            if rule.isImportant { importantBlocks.append(converted) } else { blocks.append(converted) }
+        let converted = concurrentPieces(count: blocking.count, pieceSize: 8192) { blocking[$0].map(convertNetwork) }.joined()
+        for (rule, safariRule) in zip(blocking, converted) {
+            guard let safariRule else { skipped += 1; continue }
+            if rule.isImportant { importantBlocks.append(safariRule) } else { blocks.append(safariRule) }
         }
 
-        let (generic, specific, cosmeticSkipped) = convertCosmetic(cosmetic, exceptions: exceptions)
+        let (generic, specific, cosmeticSkipped) = convertCosmetic(cosmetic, exceptions: exceptions.global)
         skipped += cosmeticSkipped
 
         // Exceptions are never truncated; blocking rules give way in reverse priority.

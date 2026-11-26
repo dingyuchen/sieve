@@ -66,11 +66,10 @@ public struct ContentBlockerRule: Codable, Hashable, Sendable {
     /// `JSONEncoder` with `[.withoutEscapingSlashes, .sortedKeys]` writes, several times faster.
     public static func encode(_ rules: [ContentBlockerRule]) throws -> Data {
         // Large lists are written in parallel pieces, then joined.
-        let pieceSize = 8192
-        let pieces = concurrentMap((rules.count + pieceSize - 1) / pieceSize) { piece in
+        let pieces = concurrentPieces(count: rules.count, pieceSize: 8192) { range in
             var out: [UInt8] = []
-            out.reserveCapacity(pieceSize * 128)
-            for i in (piece * pieceSize)..<min(rules.count, (piece + 1) * pieceSize) {
+            out.reserveCapacity(range.count * 128)
+            for i in range {
                 if i > 0 { out.append(UInt8(ascii: ",")) }
                 rules[i].writeJSON(to: &out)
             }

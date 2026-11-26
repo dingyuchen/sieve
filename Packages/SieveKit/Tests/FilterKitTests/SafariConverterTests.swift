@@ -180,8 +180,10 @@ final class SafariConverterTests: XCTestCase {
         rules += convert(["||ads.com^$third-party,match-case", "example.com##.ad", "@@||x.org^$elemhide", "@@||y.org^$document", "/ad[0-9]+/$image,domain=a.com|~b.com"])
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes, .sortedKeys]
-        XCTAssertEqual(String(decoding: try ContentBlockerRule.encode(rules), as: UTF8.self),
-                       String(decoding: try encoder.encode(rules), as: UTF8.self))
+        XCTAssertEqual(try ContentBlockerRule.encode(rules), try encoder.encode(rules))
+        // More rules than one encoding piece.
+        let many = (0..<20_000).map { ContentBlockerRule(trigger: .init(urlFilter: "a\($0)\""), action: .init(type: .block)) }
+        XCTAssertEqual(try ContentBlockerRule.encode(many), try encoder.encode(many))
         XCTAssertEqual(try ContentBlockerRule.encode([]), try encoder.encode([ContentBlockerRule]()))
     }
 }

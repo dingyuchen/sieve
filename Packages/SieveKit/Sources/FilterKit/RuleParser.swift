@@ -21,18 +21,18 @@ public struct RuleParser: Sendable {
 
     private enum CosmeticKind { case hide, procedural, css, cssProcedural, js }
 
-    private static let markers: [([UInt8], CosmeticKind, Bool)] = ([
+    private static let markers: [(marker: String, kind: CosmeticKind, isException: Bool)] = [
         ("#@%#", .js, true), ("#%#", .js, false),
         ("#@$?#", .cssProcedural, true), ("#$?#", .cssProcedural, false),
         ("#@$#", .css, true), ("#$#", .css, false),
         ("#@?#", .procedural, true), ("#?#", .procedural, false),
         ("#@#", .hide, true), ("##", .hide, false),
-    ] as [(String, CosmeticKind, Bool)]).map { (Array($0.0.utf8), $0.1, $0.2) }
+    ]
 
     /// The marker starting at `idx`, which must be the index of a `#`.
-    private static func cosmeticMarker(in line: String, at idx: String.Index) -> (count: Int, kind: CosmeticKind, isException: Bool)? {
+    private static func cosmeticMarker(in line: String, at idx: String.Index) -> (marker: String, kind: CosmeticKind, isException: Bool)? {
         let rest = line.utf8[idx...]
-        return markers.first { rest.starts(with: $0.0) }.map { ($0.0.count, $0.1, $0.2) }
+        return markers.first { rest.starts(with: $0.marker.utf8) }
     }
 
     /// Bytes allowed in the domain part before a cosmetic marker.
@@ -58,10 +58,10 @@ public struct RuleParser: Sendable {
         let domainPart = line[..<hashIdx]
         if domainPart.hasPrefix("[$") { return .unsupported(reason: "cosmetic modifiers") }
         guard domainPart.utf8.allSatisfy(Self.isDomainListByte) else { return nil }
-        guard let (markerCount, kind, isException) = Self.cosmeticMarker(in: line, at: hashIdx) else {
+        guard let (marker, kind, isException) = Self.cosmeticMarker(in: line, at: hashIdx) else {
             return domainPart.isEmpty ? .ignored : nil
         }
-        let body = line[line.utf8.index(hashIdx, offsetBy: markerCount)...].trimmingWhitespace()
+        let body = line[line.utf8.index(hashIdx, offsetBy: marker.utf8.count)...].trimmingWhitespace()
         guard !body.isEmpty || (kind == .hide && isException) else { return .unsupported(reason: "empty cosmetic body") }
 
         let domainText = domainPart.utf8Contains(byte: UInt8(ascii: "*"))
@@ -240,16 +240,24 @@ public struct RuleParser: Sendable {
         "reason", "client", "dnstype", "dnsrewrite", "ctag",
     ]
 
+    // Options are split at ASCII delimiters (`$`, `,`, `=`, `~`) found by byte, as AdGuard's
+    // tokenizer does, so a delimiter followed by a combining mark still counts as a delimiter.
+
+    /// `~Name=value` → `name`.
     private static func optionName(_ option: Substring) -> String {
-        var name = option.hasPrefix("=")
-            ? option.split(separator: "=", maxSplits: 1).first ?? ""  // `split` skips the empty name
-            : option.utf8.firstIndex(of: UInt8(ascii: "=")).map { option[..<$0] } ?? option
-        if name.hasPrefix("~") { name.removeFirst() }
-        if name.utf8.contains(where: { (UInt8(ascii: "A")...UInt8(ascii: "Z")).contains($0) || $0 >= 0x80 }) {
-            return name.lowercased()
-        }
-        return String(name)
+        var name = option.utf8.firstIndex(of: UInt8(ascii: "=")).map { option[..<$0] } ?? option
+        if isNegated(name) { name = name[name.utf8.index(after: name.startIndex)...] }
+        return name.lowercased()
     }
+
+    /// `name=value` → `value`; nil if there is none.
+    private static func optionValue(_ option: Substring) -> String? {
+        guard let equals = option.utf8.firstIndex(of: UInt8(ascii: "=")) else { return nil }
+        let value = option[option.utf8.index(after: equals)...]
+        return value.isEmpty ? nil : String(value)
+    }
+
+    private static func isNegated(_ option: Substring) -> Bool { option.utf8.first == UInt8(ascii: "~") }
 
     private static func looksLikeOptions(_ text: Substring) -> Bool {
         guard !text.isEmpty else { return false }
@@ -263,7 +271,7 @@ public struct RuleParser: Sendable {
     static func splitOptions(_ text: Substring) -> (Substring, Substring?) {
         var searchEnd = text.endIndex
         while let dollar = text.utf8[..<searchEnd].lastIndex(of: UInt8(ascii: "$")) {
-            let options = text[text.index(after: dollar)...]
+            let options = text[text.utf8.index(after: dollar)...]
             if looksLikeOptions(options) { return (text[..<dollar], options) }
             searchEnd = dollar
         }
@@ -295,9 +303,9 @@ public struct RuleParser: Sendable {
         var onlyIneffectiveOptions = false
         if let optionsPart {
             for option in optionsPart.split(separator: ",") {
-                let negated = option.hasPrefix("~")
+                let negated = Self.isNegated(option)
                 let name = Self.optionName(option)
-                let value = option.split(separator: "=", maxSplits: 1).dropFirst().first.map(String.init)
+                let value = Self.optionValue(option)
                 if Self.unsupportedOptions.contains(name) { return .unsupported(reason: "$\(name)") }
                 if let type = Self.typeOptions[name] {
                     if negated { rule.excludedResourceTypes.insert(type) } else { rule.resourceTypes.insert(type) }

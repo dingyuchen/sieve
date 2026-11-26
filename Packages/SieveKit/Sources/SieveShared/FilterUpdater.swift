@@ -190,25 +190,21 @@ public struct FilterUpdater: FilterCompiling {
         }
 
         // The DNS list doesn't depend on the conversion, so it's built alongside it.
-        var converted: Result<(PipelineOutput, Data), Error>!
-        var dns = DNSBlocklistBuilder()
-        var dnsData = Data()
-        DispatchQueue.concurrentPerform(iterations: 2) { task in
-            if task == 0 {
-                converted = Result {
-                    let output = try FilterPipeline().run(sources: sources)
-                    return (output, try output.advanced.encoded())
-                }
-            } else {
-                for text in dnsTexts { dns.add(listText: text) }
-                dnsData = dns.build()
+        let (converted, dns) = concurrently({ [sources] in
+            Result {
+                let output = try FilterPipeline().run(sources: sources)
+                return (output: output, advanced: try output.advanced.encoded())
             }
-        }
+        }, { [dnsTexts] in
+            var builder = DNSBlocklistBuilder()
+            for text in dnsTexts { builder.add(listText: text) }
+            return (data: builder.build(), domainCount: builder.blockedCount)
+        })
         let (output, advanced) = try converted.get()
         try Task.checkCancellation()
-        return BuildOutput(shards: output.shards.mapValues(\.json), advanced: advanced, dns: dnsData,
+        return BuildOutput(shards: output.shards.mapValues(\.json), advanced: advanced, dns: dns.data,
                            ruleCounts: output.shards.mapValues(\.ruleCount), advancedRuleCount: output.advanced.rules.count,
-                           dnsDomainCount: dns.blockedCount, truncatedCount: output.shards.values.reduce(0) { $0 + $1.truncated },
+                           dnsDomainCount: dns.domainCount, truncatedCount: output.shards.values.reduce(0) { $0 + $1.truncated },
                            stats: output.stats)
     }
 

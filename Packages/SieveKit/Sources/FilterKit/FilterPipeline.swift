@@ -70,26 +70,25 @@ public struct FilterPipeline: Sendable {
     public static let compilerVersion = 1
 
     public var converter: SafariConverter
+    /// Lists are parsed in pieces of about this many bytes, in parallel.
+    var chunkSize = 128 * 1024
 
     public init(converter: SafariConverter = SafariConverter()) {
         self.converter = converter
     }
 
-    /// Lists are parsed in pieces of about this many bytes, in parallel.
-    static let chunkSize = 128 * 1024
-
     public func run(sources: [FilterSource]) throws -> PipelineOutput {
         // Merged in a function of its own, so the parsed pieces are freed before conversion.
-        let (stats, networkByShard, cosmeticByShard, exceptions, advanced) = Self.parseAll(sources)
+        let (stats, networkByShard, cosmeticByShard, exceptions, advanced) = Self.parseAll(sources, chunkSize: chunkSize)
 
         // A shard with only exceptions blocks nothing; emit an empty list instead.
-        let convertedExceptions = converter.convertExceptions(exceptions)
+        let preparedExceptions = converter.prepare(exceptions)
         let outputs = concurrentMap(BlockerShard.allCases.count) { i in
             let shard = BlockerShard.allCases[i]
             let network = networkByShard[shard] ?? [], cosmetic = cosmeticByShard[shard] ?? []
             let result = !network.isEmpty || !cosmetic.isEmpty
-                ? converter.convert(network: network, cosmetic: cosmetic, exceptions: exceptions, converted: convertedExceptions)
-                : SafariConversionResult(rules: [], skipped: convertedExceptions.skipped, truncated: 0)
+                ? converter.convert(network: network, cosmetic: cosmetic, exceptions: preparedExceptions)
+                : SafariConversionResult(rules: [], skipped: preparedExceptions.skipped, truncated: 0)
             return Result {
                 ShardOutput(json: try ContentBlockerRule.encode(result.rules), ruleCount: result.rules.count,
                             skipped: result.skipped, truncated: result.truncated)
@@ -100,7 +99,7 @@ public struct FilterPipeline: Sendable {
         return PipelineOutput(shards: shards, advanced: advanced, stats: stats)
     }
 
-    private static func parseAll(_ sources: [FilterSource]) -> (
+    private static func parseAll(_ sources: [FilterSource], chunkSize: Int) -> (
         PipelineStats, [BlockerShard: [NetworkRule]], [BlockerShard: [CosmeticRule]], GlobalExceptions, AdvancedRuleSet
     ) {
         let badfilters = Self.collectBadfilters(sources)
@@ -108,7 +107,7 @@ public struct FilterPipeline: Sendable {
         // Parse every list in line-aligned pieces on all cores, then merge the pieces in
         // order, so the result is the same as parsing the lists line by line.
         let pieces = sources.flatMap { source in
-            source.text.lineAlignedChunks(size: Self.chunkSize).map { (text: $0, source: source) }
+            source.text.lineAlignedChunks(size: chunkSize).map { (text: $0, source: source) }
         }
         var parsed = concurrentMap(pieces.count) { i in
             Self.parse(pieces[i].text, trusted: pieces[i].source.trusted, badfilters: badfilters)

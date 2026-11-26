@@ -45,6 +45,15 @@ final class RuleParserTests: XCTestCase {
         XCTAssertEqual(parser.parse("@@||example.com^$content"), .unsupported(reason: "exception has no iOS effect"))
     }
 
+    /// Delimiters are ASCII bytes, so an accent after one leaves an unknown option name or
+    /// value rather than shifting where the option starts.
+    func testCombiningMarkAfterOptionDelimiter() throws {
+        let afterDollar = try XCTUnwrap(network("||ads.example^$\u{0301}script"))
+        XCTAssertTrue(afterDollar.resourceTypes.isEmpty, "\\u0301script is not the script option")
+        XCTAssertNil(SafariRegex.fromPattern(afterDollar.pattern), "the non-ASCII pattern is skipped")
+        guard case .unsupported = parser.parse("||ads.example^$domain=\u{0301}a.com") else { return XCTFail() }
+    }
+
     func testUnsupportedOptionsSkipRule() {
         XCTAssertEqual(parser.parse("||example.com/ad.js$script,redirect=noopjs"), .unsupported(reason: "$redirect"))
         XCTAssertEqual(parser.parse("||example.com^$removeparam=utm"), .unsupported(reason: "$removeparam"))

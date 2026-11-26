@@ -59,13 +59,54 @@ final class AdvancedRuleIndexTests: XCTestCase {
         let set = AdvancedRuleSet(rules: rules, cosmeticDisabledHosts: ["a.com", "b.org"], scriptsDisabledHosts: [])
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes, .sortedKeys]
-        XCTAssertEqual(String(decoding: try set.encoded(), as: UTF8.self), String(decoding: try encoder.encode(set), as: UTF8.self))
+        XCTAssertEqual(try set.encoded(), try encoder.encode(set))
         XCTAssertEqual(try AdvancedRuleSet.decode(set.encoded()).rules, rules)
         XCTAssertEqual(try AdvancedRuleSet().encoded(), try encoder.encode(AdvancedRuleSet()))
     }
 }
 
 final class FilterPipelineTests: XCTestCase {
+    /// Parsing in many small pieces gives exactly what parsing each list whole gives, whatever
+    /// the line endings and wherever a `badfilter` sits relative to the rule it disables.
+    func testParallelPiecesGiveTheSameOutput() throws {
+        var lines: [String] = []
+        for i in 0..<12_000 {
+            lines.append("||ad\(i).example^")
+            if i % 50 == 0 { lines.append("@@||ok\(i).example^$elemhide") }
+            if i % 70 == 0 { lines.append("site\(i).com##.banner-\(i)") }
+            if i % 90 == 0 { lines.append("site\(i).com##+js(aopr, x\(i))") }
+            if i % 110 == 0 { lines.append("||ad\(i).example^$badfilter") }
+        }
+        let crlf = lines.joined(separator: "\r\n")
+        let lf = lines.reversed().joined(separator: "\n")
+        let cr = lines.prefix(500).joined(separator: "\r")
+        let sources = [
+            FilterSource(id: "crlf", text: crlf, shard: .general),
+            FilterSource(id: "lf", text: lf, shard: .privacy),
+            FilterSource(id: "cr", text: cr, shard: .social),
+        ]
+        var whole = FilterPipeline()
+        whole.chunkSize = .max
+        var pieces = FilterPipeline()
+        pieces.chunkSize = 1000
+        let expected = try whole.run(sources: sources)
+        let actual = try pieces.run(sources: sources)
+        XCTAssertEqual(actual.stats, expected.stats)
+        XCTAssertEqual(try actual.advanced.encoded(), try expected.advanced.encoded())
+        for shard in BlockerShard.allCases {
+            XCTAssertEqual(actual.shards[shard]?.json, expected.shards[shard]?.json, shard.rawValue)
+        }
+        // Every 110th rule is disabled in the CRLF and LF lists (some of them by a `badfilter`
+        // in another piece), plus the 5 such rules among the CR list's 500 lines.
+        XCTAssertEqual(expected.stats.badfiltered, 2 * 110 + 5)
+
+        // More rules than one conversion piece: blocks stay in list order.
+        let rules = try JSONDecoder().decode([ContentBlockerRule].self, from: XCTUnwrap(actual.shards[.general]?.json))
+        let blocked = rules.filter { $0.action.type == .block }.map(\.trigger.urlFilter)
+        let expectedOrder = (0..<12_000).filter { $0 % 110 != 0 }.map { SafariRegex.fromPattern("||ad\($0).example^") }
+        XCTAssertEqual(blocked, expectedOrder)
+    }
+
     func testReportsTruncationPerShard() throws {
         let output = try FilterPipeline(converter: SafariConverter(maxRules: 1)).run(sources: [
             FilterSource(id: "g", text: "||one.com^\n||two.com^\n||three.com^", shard: .general),
