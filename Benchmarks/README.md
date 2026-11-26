@@ -55,3 +55,18 @@ With the default lists, WebKit takes one to three minutes per compile. Pass `--w
 - **It also shows the p99 change.** p99 is the 99th percentile of the runs, interpolated. With 8 runs per side it is close to the slowest run, so it shows how bad slow runs got and is never flagged.
 
 The raw JSON results and the report are uploaded as the `list-benchmark` artifact.
+
+## DNS query handling
+
+Run `dns` against a download root containing DNS lists, such as `adguard-dns`.
+
+```sh
+$B dns --root /tmp/sieve-lists --out /tmp/dns-baseline.json
+$B dns --root /tmp/sieve-lists --real-upstream https://cloudflare-dns.com/dns-query
+```
+
+- The local stage runs a seeded trace of 200,000 packets through the tunnel's shared DNS handler with synchronous canned upstream replies. It reports ns/query for the mixed, blocked-only and forwarded-only traces over five measured iterations after one warm-up. Use `--queries`, `--iterations` and `--warmup` to change those counts.
+- The simulated stage replays up to 5,000 queries from the same trace in bursts of eight spaced 2 ms apart. It measures time from handling the packet to producing the reply, including the fixed fake upstream delay (25 ms by default, configurable with `--rtt-ms`).
+- The optional real stage uses the same burst pattern with live DNS-over-HTTPS and counts upstream failures that produce local SERVFAIL replies. It replays 300 queries by default, configurable with `--real-queries`, and repeats the trace if needed.
+
+The summary goes to stderr. JSON contains every measured local iteration and replay latency sample, with upstream send and failure counts. Use `--out FILE` to save it, or omit the option to write it to stdout.

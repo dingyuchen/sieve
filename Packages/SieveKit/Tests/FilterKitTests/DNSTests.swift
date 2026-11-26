@@ -137,3 +137,107 @@ final class DNSPacketTests: XCTestCase {
         XCTAssertNil(UDPPacket(tcp))
     }
 }
+
+extension DNSPacketTests {
+    func testHandlerBlocksAQuerySynchronously() throws {
+        let fixture = try handlerFixture()
+        let packet = handlerPacket()
+        fixture.queue.sync {
+            var reply: UDPPacket?
+            let outcome = fixture.handler.handle(Data(packet.serialize())) { data, _ in
+                reply = UDPPacket([UInt8](data))
+            }
+            XCTAssertEqual(outcome, .blocked)
+            XCTAssertEqual(reply.map { Array($0.payload[6..<8]) }, [0, 1])
+            XCTAssertEqual(reply.map { Array($0.payload.suffix(4)) }, [0, 0, 0, 0])
+            XCTAssertNil(fixture.transport.query)
+        }
+    }
+
+    func testHandlerForwardsAllowlistedParent() throws {
+        let fixture = try handlerFixture()
+        let packet = handlerPacket()
+        fixture.queue.sync {
+            fixture.handler.allowlist = ["example.com"]
+            XCTAssertEqual(fixture.handler.handle(Data(packet.serialize())) { _, _ in }, .forwarded)
+            XCTAssertEqual(fixture.transport.query, Data(packet.payload))
+        }
+    }
+
+    func testHandlerWrapsUpstreamReplyOnHandlerQueue() throws {
+        let fixture = try handlerFixture()
+        var packet = handlerPacket()
+        packet.family = .ipv6
+        packet.source = [0xfd] + [UInt8](repeating: 0, count: 14) + [1]
+        packet.destination = [0xfd] + [UInt8](repeating: 0, count: 14) + [2]
+        var response = packet.payload
+        response[2] |= 0x80
+        let expected = packet.reply(with: response)
+        let replied = expectation(description: "upstream reply")
+        let queue = fixture.queue
+        fixture.queue.sync {
+            fixture.handler.blocklist = .empty
+            XCTAssertEqual(fixture.handler.handle(Data(packet.serialize())) { data, family in
+                dispatchPrecondition(condition: .onQueue(queue))
+                XCTAssertEqual(family, .ipv6)
+                XCTAssertEqual(UDPPacket([UInt8](data)), expected)
+                replied.fulfill()
+            }, .forwarded)
+        }
+        try XCTUnwrap(fixture.transport.completion)(Data(response), nil)
+        wait(for: [replied], timeout: 1)
+    }
+
+    func testHandlerReturnsSERVFAILWhenUpstreamFails() throws {
+        let fixture = try handlerFixture()
+        let packet = handlerPacket()
+        let replied = expectation(description: "SERVFAIL reply")
+        fixture.queue.sync {
+            fixture.handler.blocklist = .empty
+            XCTAssertEqual(fixture.handler.handle(Data(packet.serialize())) { data, _ in
+                let reply = UDPPacket([UInt8](data))
+                XCTAssertEqual(reply.map { $0.payload[3] & 0x0F }, 2)
+                XCTAssertEqual(reply.map { Array($0.payload.prefix(2)) }, Array(packet.payload.prefix(2)))
+                replied.fulfill()
+            }, .forwarded)
+        }
+        try XCTUnwrap(fixture.transport.completion)(nil, nil)
+        wait(for: [replied], timeout: 1)
+    }
+
+    func testHandlerIgnoresNonDNSPacket() throws {
+        let fixture = try handlerFixture()
+        var packet = handlerPacket()
+        packet.destinationPort = 54
+        fixture.queue.sync {
+            XCTAssertEqual(fixture.handler.handle(Data(packet.serialize())) { _, _ in
+                XCTFail("unexpected reply")
+            }, .ignored)
+            XCTAssertNil(fixture.transport.query)
+        }
+    }
+
+    private func handlerFixture() throws -> (queue: DispatchQueue, handler: DNSPacketHandler, transport: FakeDNS) {
+        let queue = DispatchQueue(label: "dns-handler-tests")
+        let transport = FakeDNS()
+        var builder = DNSBlocklistBuilder()
+        builder.block("example.com")
+        let blocklist = try DNSBlocklist(data: builder.build())
+        return (queue, DNSPacketHandler(queue: queue, blocklist: blocklist, transport: transport), transport)
+    }
+
+    private func handlerPacket() -> UDPPacket {
+        UDPPacket(family: .ipv4, source: [10, 0, 0, 2], destination: [198, 18, 0, 2],
+                  sourcePort: 54321, destinationPort: 53, payload: makeQuery())
+    }
+}
+
+private final class FakeDNS: DNSTransport {
+    private(set) var query: Data?
+    private(set) var completion: ((Data?, Error?) -> Void)?
+
+    func send(_ query: Data, completion: @escaping (Data?, Error?) -> Void) {
+        self.query = query
+        self.completion = completion
+    }
+}

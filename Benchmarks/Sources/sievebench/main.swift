@@ -7,6 +7,9 @@ import Foundation
 //   sievebench compile --root DIR [--iterations N] [--warmup N] [--webkit-iterations N] [--out FILE]
 //       Time conversion, DNS build and a full update over DIR's lists, then WebKit
 //       compilation of the resulting shards (slow: --webkit-iterations 0 skips it).
+//   sievebench dns --root DIR [--queries N] [--iterations N] [--warmup N] [--rtt-ms MS]
+//                 [--real-upstream URL] [--real-queries N] [--out FILE]
+//       Time DNS packet handling with local, simulated and optional live upstream replies.
 //   sievebench report --head FILE... [--base FILE...] [--download FILE]
 //                     [--base-label TEXT] [--head-label TEXT] [--threshold PERCENT] [--alpha P] [--note TEXT]
 //       Print a Markdown summary, comparing base and head when both are given.
@@ -55,7 +58,7 @@ func readReports<T: Decodable>(_ paths: [String], as type: T.Type) throws -> [T]
 
 let argv = Array(CommandLine.arguments.dropFirst())
 guard let command = argv.first else {
-    log("usage: sievebench download|compile|report ... (see Benchmarks/README.md)")
+    log("usage: sievebench download|compile|dns|report ... (see Benchmarks/README.md)")
     exit(2)
 }
 
@@ -85,6 +88,9 @@ do {
         }
         log(String(format: "  peak memory %.1f MB", Double(report.peakMemoryBytes) / 1_048_576))
         try write(report, to: args.one("out"))
+
+    case "dns":
+        try benchmarkDNS(args)
 
     case "report":
         let head = try readReports(args.all("head"), as: CompileReport.self)
