@@ -123,7 +123,9 @@ const SieveProcedural = (() => {
         return allElements(nodes, root).filter((el) => re.test(el.textContent || ""));
       }
       case "min-text-length": {
-        const n = Number(arg) || 0;
+        // A threshold that isn't a whole number matches nothing, rather than every element.
+        if (!/^\s*\d+\s*$/.test(arg)) return [];
+        const n = Number(arg);
         return allElements(nodes, root).filter((el) => (el.textContent || "").length >= n);
       }
       case "upward":

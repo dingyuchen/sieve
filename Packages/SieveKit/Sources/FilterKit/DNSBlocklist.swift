@@ -103,12 +103,11 @@ public struct DNSBlocklistBuilder: Sendable {
                 guard options.allSatisfy({ $0.elementsEqual("important".utf8) }) else { skipped += 1; return }
                 body = body[..<dollar]
             }
-            func dropSuffix(_ suffix: String) -> Bool {
-                guard body.count >= suffix.utf8.count, body.suffix(suffix.utf8.count).elementsEqual(suffix.utf8) else { return false }
-                body = body.dropLast(suffix.utf8.count)
-                return true
+            if body.suffix(2).elementsEqual("^|".utf8) {
+                body = body.dropLast(2)
+            } else if body.last == UInt8(ascii: "^") {
+                body = body.dropLast()
             }
-            _ = dropSuffix("^|") || dropSuffix("^")
             insert(String(Substring(body)), exception: isException)
             return
         }

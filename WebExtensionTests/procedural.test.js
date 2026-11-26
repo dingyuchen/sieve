@@ -54,6 +54,15 @@ test("procedural :has and :if-not", () => {
   assert.deepEqual(ids(P.execute(P.parse("article:has(.label:watch-attr(class))"))), ["a1", "a2"]);
 });
 
+test(":min-text-length, and an invalid threshold matches nothing", () => {
+  const w = load(HTML);
+  const P = w.SieveProcedural;
+  assert.deepEqual(ids(P.execute(P.parse("article:min-text-length(15)"))), ["a1"]);
+  assert.deepEqual(ids(P.execute(P.parse("article:min-text-length(0)"))), ["a1", "a2"]);
+  assert.deepEqual(ids(P.execute(P.parse("article:min-text-length(abc)"))), []);
+  assert.deepEqual(ids(P.execute(P.parse("article:min-text-length(\u0301 5)"))), []);
+});
+
 test("unknown operator steps match nothing", () => {
   const w = load(HTML);
   const rule = { prefix: "article", steps: [{ op: "unknown" }] };

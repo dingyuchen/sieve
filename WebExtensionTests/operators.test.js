@@ -6,7 +6,7 @@ const { operators } = require("../Extensions/WebExtension/Resources/procedural.j
 
 test("Swift and JavaScript recognize the same procedural operators", () => {
   const parser = fs.readFileSync(path.join(__dirname, "../Packages/SieveKit/Sources/FilterKit/RuleParser.swift"), "utf8");
-  const list = /\bproceduralPseudoClasses\s*=\s*\[([^\]]*)\]/.exec(parser);
+  const list = /\bproceduralPseudoClasses\s*(?::[^=]*)?=\s*\[([^\]]*)\]/.exec(parser);
   assert.ok(list, "Swift proceduralPseudoClasses array exists");
   const swiftOperators = Array.from(list[1].matchAll(/":([a-z-]+)\("/g), (match) => match[1]);
   assert.deepEqual(new Set(swiftOperators), new Set(operators.filter((op) => op !== "has")));
