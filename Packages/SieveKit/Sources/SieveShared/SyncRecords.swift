@@ -90,7 +90,7 @@ public struct DownloadsStore: Sendable {
 
     /// Reconciles the cache once per sync, while readers and download commits are excluded.
     func maintain(lists: [FilterListConfig]) throws {
-        let recoveryError: DecodingError? = try Coordinated.write(paths.downloads) { url in
+        try Coordinated.write(paths.downloads) { url in
             let original: [String: DownloadRecord]
             let decodeError: DecodingError?
             do {
@@ -145,10 +145,9 @@ public struct DownloadsStore: Sendable {
             for file in files where !referenced.contains(file.lastPathComponent) {
                 try? FileManager.default.removeItem(at: file)
             }
-            return decodeError
         }
-        // Defer downloads and publication until the next pass after recovering the index.
-        if let recoveryError { throw recoveryError }
+        // A recovered index is complete enough to sync from: lists it couldn't place are due
+        // now, and the damaged file is kept beside it.
     }
 
     private func recoveredDigest(id: String, files: [URL]) throws -> String? {
@@ -158,14 +157,16 @@ public struct DownloadsStore: Sendable {
             return name.hasPrefix(prefix) && name.dropFirst(prefix.count).count == 64
         }
         // With no index, prefer the newest intact snapshot. Filename order breaks timestamp ties.
-        let dated = try candidates.map { file in
-            (file, try file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate ?? .distantPast)
+        let dated = candidates.map { file in
+            (file, (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast)
         }
         let sorted = dated.sorted { lhs, rhs in
             lhs.1 == rhs.1 ? lhs.0.lastPathComponent < rhs.0.lastPathComponent : lhs.1 > rhs.1
         }
         for (file, _) in sorted {
-            let digest = Digest.sha256(try Data(contentsOf: file))
+            // One unreadable snapshot mustn't stop recovery from reaching an older intact one.
+            guard let data = try? Data(contentsOf: file) else { continue }
+            let digest = Digest.sha256(data)
             if file.lastPathComponent == paths.listText(id: id, digest: digest).lastPathComponent {
                 return digest
             }

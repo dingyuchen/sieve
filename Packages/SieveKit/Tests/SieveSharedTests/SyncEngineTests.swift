@@ -353,7 +353,7 @@ final class SyncEngineTests: XCTestCase {
         XCTAssertTrue(try DNSBlocklist(contentsOf: paths.dnsBlocklist).isBlocked("user.example"))
     }
 
-    func testDamagedIndexIsBackedUpAndRecoversSnapshotsBeforeNextSync() async throws {
+    func testDamagedIndexIsBackedUpAndRecoveredInTheSameSync() async throws {
         let paths = try fixture()
         let settings = SettingsStore(paths: paths)
         let list = FilterListConfig(id: "test", name: "Test", url: URL(string: "https://example.com/list")!,
@@ -372,22 +372,44 @@ final class SyncEngineTests: XCTestCase {
         let names = try FileManager.default.contentsOfDirectory(atPath: paths.root.path)
         let backup = try XCTUnwrap(names.first { $0.hasPrefix("downloads.damaged-") })
         XCTAssertEqual(try Data(contentsOf: paths.root.appendingPathComponent(backup)), damaged)
-        XCTAssertEqual(try Data(contentsOf: paths.dnsBlocklist), original)
+        XCTAssertNotEqual(try Data(contentsOf: paths.dnsBlocklist), original, "the pending rule edit is published")
         let recovered = try XCTUnwrap(DownloadsStore(paths: paths).load()[list.id])
         XCTAssertEqual(recovered.sha256, Digest.sha256(data))
-        XCTAssertNil(recovered.sourceURL)
+        XCTAssertNil(recovered.sourceURL, "the failed refetch leaves the source unknown, so it stays due")
         let error = await engine.lastBuildError
-        XCTAssertNotNil(error)
-        let beforeRetry = await downloader.calls
-        XCTAssertEqual(beforeRetry.count, 1)
+        XCTAssertNil(error)
 
-        await engine.run()
+        // The recovered snapshot is used even though refetching it failed.
         let dns = try DNSBlocklist(contentsOf: paths.dnsBlocklist)
         XCTAssertTrue(dns.isBlocked("cached.example"))
         XCTAssertTrue(dns.isBlocked("user.example"))
         let calls = await downloader.calls
         XCTAssertEqual(calls.count, 2)
         XCTAssertNil(calls.last?.previous)
+    }
+
+    func testRecoverySkipsAnUnreadableSnapshot() async throws {
+        let paths = try fixture()
+        let list = FilterListConfig(id: "test", name: "Test", url: URL(string: "https://example.com/list")!,
+                                    enabled: true, isCustom: true)
+        try SettingsStore(paths: paths).update { $0.lists.append(list) }
+        try paths.createDirectories()
+        let older = Data("||older.example^".utf8), newer = Data("||newer.example^".utf8)
+        let olderURL = paths.listText(id: list.id, digest: Digest.sha256(older))
+        let newerURL = paths.listText(id: list.id, digest: Digest.sha256(newer))
+        try older.write(to: olderURL)
+        try newer.write(to: newerURL)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -60)], ofItemAtPath: olderURL.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: newerURL.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: newerURL.path) }
+        try Data("{ broken".utf8).write(to: paths.downloads, options: .atomic)
+
+        let engine = SyncEngine(paths: paths, downloader: ScriptedDownloader([list.id: [.failed("offline")]]),
+                                compiler: FilterUpdater(paths: paths))
+        await engine.run()
+
+        XCTAssertEqual(DownloadsStore(paths: paths).load()[list.id]?.sha256, Digest.sha256(older))
+        XCTAssertTrue(try DNSBlocklist(contentsOf: paths.dnsBlocklist).isBlocked("older.example"))
     }
 
     func testUnchangedDownloadsSkipBuild() async throws {
