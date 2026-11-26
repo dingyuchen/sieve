@@ -63,12 +63,8 @@ struct SieveDriver {
         app.switches.matching(NSPredicate(format: "label BEGINSWITH %@", name)).firstMatch
     }
 
-    func lastSuccessfulCheck(for list: XCUIElement) -> Date? {
-        let label = list.label
-        guard let range = label.range(of: #"Updated [0-9-]+T[0-9:.]+Z"#, options: .regularExpression) else {
-            return nil
-        }
-        let timestamp = String(label[range].dropFirst("Updated ".count))
+    func lastSuccessfulCheck(for element: XCUIElement) -> Date? {
+        guard element.exists, let timestamp = element.value as? String else { return nil }
         return try? Date(timestamp, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true))
     }
 
