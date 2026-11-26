@@ -11,10 +11,9 @@ GitHub plays a video inline only when it's uploaded as a `user-attachments` asse
 
 Follow `UITests/README.md`. The points that matter for a PR:
 
-- **Use an iOS 26.x simulator** that no other session is using. Content blockers can't reload on iOS 27.0.
-- **Record every flow in one run**: `scripts/record-flows.sh <udid> <out-dir>`. The flows build on each other's state. `test01` erases the device, and `realworld` ends by uninstalling Sieve. So a single later flow can't be re-run on its own after a full run, and neither can a run that was killed partway. Start again from `test01`.
-- **Check host load first** with `uptime` and `xcrun simctl list devices booted`. Other recording sessions on the same Mac make Safari's toolbar stop responding to tests, which shows up as `Failed to tap "ReloadButton"` or `Missing "Sieve Advanced"`. When `test01` fails that way, every later flow fails too. Wait for the other session to finish before re-recording. Wait on its PID with `while kill -0 <pid>; do sleep 30; done`, not with `pgrep -f <pattern>`, because the pattern also matches the waiting shell's own command line.
-- Run the script in the background. It reports time spent on the build, simulator setup, UI tests and movie processing. Safari rule compilation can take minutes, especially on a busy host.
+- Use a simulator that no other session is using. Check host load with `uptime` and `xcrun simctl list devices booted`.
+- Record all six flows with `scripts/record-flows.sh <udid> <out-dir>`. Onboarding erases the simulator for a clean first launch. See `UITests/README.md` for running individual flows.
+- The script reports time spent on the build, simulator setup, UI tests and movie processing.
 - Read the script's PASSED/FAILED summary and `<out-dir>/<flow>.log`. The script exits non-zero if any flow fails, but a pipe such as `| grep` hides that exit code.
 
 ## 2. Compress
@@ -49,11 +48,9 @@ Write the PR body to `<work-dir>/body.md`. Give each flow a heading with its res
 
 ![](attachments/test01_Onboarding.mp4)
 
-### Real-world Safari ❌
+### DNS and manual update ✅
 
-Safari didn't accept the first adblock-tester.com load, so there's no "Sieve on" score.
-
-![](attachments/realworld.mp4)
+![](attachments/test05_DNSAndUpdate.mp4)
 ```
 
 Then pass one `--attach` per video:
@@ -81,4 +78,4 @@ gh api repos/{owner}/{repo}/pulls/<number> --jq '{assets: ([.body | scan("https:
 
 - Label each flow ✅ or ❌ in the PR, and give the failure reason from its log.
 - If you combine flows from different runs, say which run each came from and that the runs were on the same commit.
-- Simulator results can't stand in for device-only behaviour, such as Settings deep links or VPN permission prompts. Say what still needs a check on a real device.
+- Simulator results can't stand in for device-only behaviour, such as a real VPN permission prompt or DNS traffic through the packet tunnel. Say what still needs a check on a real device.

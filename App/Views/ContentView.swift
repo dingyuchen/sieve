@@ -44,10 +44,7 @@ struct UpdateStatusBar: View {
         switch progress.phase {
         case .idle: return ""
         case .downloading: return "Downloading filter lists…"
-        case .building: return "Converting rules…"
-        case .reloading:
-            let current = min(progress.completed + 1, progress.total)
-            return "Updating Safari (\(current)/\(progress.total))…"
+        case .building: return "Building DNS blocklist…"
         }
     }
 }
