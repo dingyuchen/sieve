@@ -57,20 +57,4 @@ public enum Domain {
         }
         return result
     }
-
-    /// Parses `a.com,~b.com` (cosmetic) or `a.com|~b.com` (`$domain=`).
-    /// Returns nil if the list contains entries we cannot represent (e.g. `example.*`, regexes).
-    public static func parseList(_ raw: String, separator: Character) -> DomainConstraint? {
-        var constraint = DomainConstraint()
-        for part in raw.split(separator: separator) {
-            var item = part.trimmingWhitespace()
-            var negated = false
-            if item.hasPrefix("~") { negated = true; item.removeFirst() }
-            item = normalize(item)
-            if item.isEmpty { continue }
-            guard isValidHostname(item) else { return nil }
-            if negated { constraint.exclude.append(item) } else { constraint.include.append(item) }
-        }
-        return constraint
-    }
 }

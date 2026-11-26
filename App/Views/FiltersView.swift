@@ -1,31 +1,18 @@
-import FilterKit
 import SieveShared
 import SwiftUI
 
 struct FiltersView: View {
     @EnvironmentObject private var model: AppModel
     @State private var showingAdd = false
-
-    private var groups: [(title: String, footer: String, target: FilterListConfig.Target)] {
-        BlockerShard.allCases.filter { $0 != .custom }.map {
-            ($0.displayName, "Safari · \($0.displayName) blocker", FilterListConfig.Target.contentBlocker($0))
-        } + [("DNS", "System-wide · used by DNS protection", .dns)]
-    }
+    @State private var regionsExpanded: Bool?
 
     var body: some View {
         NavigationStack {
             List {
-                ForEach(groups, id: \.title) { group in
-                    Section {
-                        ForEach(model.settings.lists.filter { $0.target == group.target }) { list in
-                            FilterListRow(list: binding(for: list), download: model.downloads[list.id])
-                                .deleteDisabled(!list.isCustom)  // built-in lists can only be switched off
-                        }
-                        .onDelete { offsets in delete(offsets, in: group.target) }
-                    } header: {
-                        Text(group.title)
-                    } footer: {
-                        Text(group.footer)
+                let listsByGroup = Dictionary(grouping: model.settings.lists, by: \.group)
+                ForEach(FilterListGroup.allCases, id: \.self) { group in
+                    if let lists = listsByGroup[group] {
+                        listSection(group, lists: lists)
                     }
                 }
             }
@@ -44,6 +31,54 @@ struct FiltersView: View {
         }
     }
 
+    private func listSection(_ group: FilterListGroup, lists: [FilterListConfig]) -> some View {
+        let enabledCount = lists.filter(\.enabled).count
+        let summary = "\(enabledCount) of \(lists.count) enabled"
+        return Section {
+            if group == .regions {
+                DisclosureGroup(isExpanded: Binding(
+                    get: { regionsExpanded ?? (enabledCount > 0) },
+                    set: { regionsExpanded = $0 }
+                )) {
+                    listRows(lists)
+                } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(group.title)
+                        Text(summary).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            } else {
+                listRows(lists)
+            }
+        } header: {
+            if group != .regions {
+                HStack {
+                    Text(group.title)
+                    Spacer()
+                    Text(summary)
+                }
+            }
+        } footer: {
+            if group == .dns {
+                Text("Lists with mostly cosmetic filters contribute few or no DNS domains. uBlock Origin Lite handles cosmetic filtering in Safari.")
+            }
+        }
+    }
+
+    private func listRows(_ lists: [FilterListConfig]) -> some View {
+        ForEach(lists) { list in
+            FilterListRow(
+                list: binding(for: list),
+                domainCount: model.build?.listDomainCounts[list.id],
+                // Until the current URL downloads, the build still uses the last verified text,
+                // so its record (including a failed fetch of the new URL) describes this list.
+                download: model.downloads[list.id]
+            )
+            .deleteDisabled(!list.isCustom)
+        }
+        .onDelete { delete($0, from: lists) }
+    }
+
     /// Binds a row by list ID, not array position: positions shift when a list is deleted,
     /// and a stale index-based binding crashes when SwiftUI reads it during the update.
     private func binding(for list: FilterListConfig) -> Binding<FilterListConfig> {
@@ -59,9 +94,8 @@ struct FiltersView: View {
         )
     }
 
-    private func delete(_ offsets: IndexSet, in target: FilterListConfig.Target) {
-        let visible = model.settings.lists.filter { $0.target == target }
-        let ids = offsets.map { visible[$0] }.filter(\.isCustom).map(\.id)
+    private func delete(_ offsets: IndexSet, from lists: [FilterListConfig]) {
+        let ids = offsets.map { lists[$0] }.filter(\.isCustom).map(\.id)
         guard !ids.isEmpty else { return }
         commit { $0.removeAll { ids.contains($0.id) } }
     }
@@ -74,12 +108,18 @@ struct FiltersView: View {
 
 private struct FilterListRow: View {
     @Binding var list: FilterListConfig
+    let domainCount: Int?
     let download: DownloadRecord?
 
     var body: some View {
         Toggle(isOn: $list.enabled) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(list.name)
+                if let domainCount {
+                    Text(domainCount == 0 ? "No DNS rules" : "\(domainCount.formatted()) DNS domains")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 if let error = download?.lastError {
                     Text(error).font(.caption).foregroundStyle(.red)
                 } else if let date = download?.date {
@@ -91,6 +131,20 @@ private struct FilterListRow: View {
                 }
             }
         }
+        .accessibilityIdentifier("filter-list-\(list.id)")
+        #if DEBUG
+        .overlay(alignment: .topLeading) {
+            if SieveApp.testsManualFilterUpdate, let date = download?.date {
+                Color.clear
+                    .frame(width: 1, height: 1)
+                    .accessibilityRepresentation {
+                        Text("Last successful check")
+                            .accessibilityValue(date.ISO8601Format(.init(includingFractionalSeconds: true)))
+                            .accessibilityIdentifier("filter-list-check-\(list.id)")
+                    }
+            }
+        }
+        #endif
     }
 }
 
@@ -101,7 +155,6 @@ private struct AddFilterListView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var urlText = ""
-    @State private var targetKey = BlockerShard.general.rawValue
 
     private var url: URL? {
         guard let url = URL(string: urlText.trimmingCharacters(in: .whitespaces)),
@@ -119,17 +172,7 @@ private struct AddFilterListView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 } footer: {
-                    Text("Adblock Plus, uBlock Origin and AdGuard syntax are supported. DNS lists also accept hosts files and plain domain lists.")
-                }
-                Section("Use for") {
-                    Picker("Target", selection: $targetKey) {
-                        ForEach(BlockerShard.allCases.filter { $0 != .custom }, id: \.rawValue) {
-                            Text("Safari · \($0.displayName)").tag($0.rawValue)
-                        }
-                        Text("DNS (all apps)").tag("dns")
-                    }
-                    .pickerStyle(.inline)
-                    .labelsHidden()
+                    Text("Use a hosts file, a plain domain list, or a list with DNS rules such as ||ads.example^.")
                 }
             }
             .alert("Couldn't save the list", isPresented: $saveFailed) {
@@ -144,10 +187,9 @@ private struct AddFilterListView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Add") {
                         guard let url else { return }
-                        let target: FilterListConfig.Target = BlockerShard(rawValue: targetKey).map { .contentBlocker($0) } ?? .dns
                         let title = name.trimmingCharacters(in: .whitespaces)
                         let list = FilterListConfig(id: "custom-\(UUID().uuidString.prefix(8))", name: title.isEmpty ? (url.host() ?? "Custom list") : title,
-                                                    url: url, target: target, enabled: true, isCustom: true)
+                                                    url: url, enabled: true, isCustom: true)
                         if onAdd(list) { dismiss() } else { saveFailed = true }
                     }
                     .disabled(url == nil)

@@ -2,25 +2,31 @@ import FilterKit
 import Foundation
 
 public struct FilterListConfig: Codable, Identifiable, Hashable, Sendable {
-    public enum Target: Codable, Hashable, Sendable {
-        case contentBlocker(BlockerShard)
-        case dns
-    }
-
     public var id: String
     public var name: String
     public var url: URL
-    public var target: Target
     public var enabled: Bool
     public var isCustom: Bool
 
-    public init(id: String, name: String, url: URL, target: Target, enabled: Bool, isCustom: Bool = false) {
+    public init(id: String, name: String, url: URL, enabled: Bool, isCustom: Bool = false) {
         self.id = id
         self.name = name
         self.url = url
-        self.target = target
         self.enabled = enabled
         self.isCustom = isCustom
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, url, enabled, isCustom
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(String.self, forKey: .id)
+        name = try values.decode(String.self, forKey: .name)
+        url = try values.decode(URL.self, forKey: .url)
+        enabled = try values.decode(Bool.self, forKey: .enabled)
+        isCustom = try values.decodeIfPresent(Bool.self, forKey: .isCustom) ?? false
     }
 }
 
@@ -63,10 +69,49 @@ public struct SieveSettings: Codable, Hashable, Sendable {
         self.dnsUpstream = dnsUpstream
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case lists, userRules, allowlist, dnsEnabled, dnsUpstream
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        lists = try values.decode([StoredList].self, forKey: .lists).compactMap(\.list)
+        userRules = try values.decode(String.self, forKey: .userRules)
+        allowlist = try values.decode([String].self, forKey: .allowlist)
+        dnsEnabled = try values.decode(Bool.self, forKey: .dnsEnabled)
+        dnsUpstream = try values.decode(DNSUpstream.self, forKey: .dnsUpstream)
+    }
+
+    private struct StoredList: Decodable {
+        private enum CodingKeys: String, CodingKey { case target }
+
+        // The old target enum encoded its associated shard as a string.
+        private enum LegacyTarget: Decodable {
+            case contentBlocker(String)
+            case dns
+        }
+
+        let list: FilterListConfig?
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            let target = try values.decodeIfPresent(LegacyTarget.self, forKey: .target)
+            var config = try FilterListConfig(from: decoder)
+            if case .contentBlocker? = target {
+                // Keep custom URLs for users to opt back into after checking their DNS rules.
+                guard config.isCustom else {
+                    list = nil
+                    return
+                }
+                config.enabled = false
+            }
+            list = config
+        }
+    }
+
     public var allowlistSet: Set<String> { Set(allowlist.map(Domain.normalize)) }
 
-    /// Sets whether `host` is allowlisted. Idempotent, so a request based on what a (possibly
-    /// stale) popup showed can't do the opposite of what the user asked.
+    /// Sets whether `host` is allowlisted. Applying the same edit again has no effect.
     /// - Returns: whether the host is allowlisted afterwards.
     @discardableResult
     public mutating func setAllowlisted(_ host: String, _ allowlisted: Bool) -> Bool {
@@ -90,8 +135,14 @@ public struct SieveSettings: Codable, Hashable, Sendable {
         return d
     }
 
-    /// Adds built-in lists introduced by app updates without touching user choices.
+    /// Refreshes catalog metadata while preserving the user's list choices.
     mutating func mergeCatalog() {
+        lists = lists.compactMap { list in
+            guard !list.isCustom else { return list }
+            guard var current = FilterCatalog.entry(id: list.id) else { return nil }
+            current.enabled = list.enabled
+            return current
+        }
         let known = Set(lists.map(\.id))
         lists.append(contentsOf: FilterCatalog.defaults.filter { !known.contains($0.id) })
     }
@@ -111,10 +162,23 @@ public struct SettingsStore: Sendable {
         case damaged(Error)
     }
 
-    /// Returns defaults only when the settings file is missing.
+    /// Saves the initial list choices when the settings file is missing.
     public func load() throws -> SieveSettings {
+        try load(preferredLanguages: Locale.preferredLanguages)
+    }
+
+    func load(preferredLanguages: [String]) throws -> SieveSettings {
         do {
-            return try Coordinated.read(paths.settings, Self.read)
+            if let settings = try Coordinated.read(paths.settings, Self.read) {
+                return settings
+            }
+            return try Coordinated.write(paths.settings) { url in
+                // Another process may have created settings since the read.
+                if let settings = try Self.read(url) { return settings }
+                let settings = Self.initialSettings(preferredLanguages: preferredLanguages)
+                try JSONFile.write(settings, to: url)
+                return settings
+            }
         } catch let error as ReadError {
             throw error
         } catch {
@@ -127,7 +191,7 @@ public struct SettingsStore: Sendable {
     public func update<T>(_ body: (inout SieveSettings) throws -> T) throws -> T {
         let (result, changed) = try Coordinated.write(paths.settings) { url in
             let original = try Self.read(url)
-            var settings = original
+            var settings = original ?? Self.initialSettings(preferredLanguages: Locale.preferredLanguages)
             let result = try body(&settings)
             guard settings != original else { return (result, false) }
             try JSONFile.write(settings, to: url)
@@ -153,12 +217,16 @@ public struct SettingsStore: Sendable {
         return movedTo
     }
 
-    private static func read(_ url: URL) throws -> SieveSettings {
+    private static func initialSettings(preferredLanguages: [String]) -> SieveSettings {
+        SieveSettings(lists: FilterCatalog.firstLaunchLists(preferredLanguages: preferredLanguages))
+    }
+
+    private static func read(_ url: URL) throws -> SieveSettings? {
         let data: Data
         do {
             data = try Data(contentsOf: url)
         } catch where error.isNoSuchFile {
-            return SieveSettings()
+            return nil
         } catch {
             throw ReadError.unreadable(error)
         }

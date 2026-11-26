@@ -1,3 +1,0 @@
-! Title: Sieve test list
-! Served locally for UI tests
-localhost##.sieve-custom-list-banner

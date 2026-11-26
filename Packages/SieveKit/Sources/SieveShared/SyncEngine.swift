@@ -1,7 +1,7 @@
 import Foundation
 
 public actor SyncEngine {
-    public enum Phase: Equatable, Sendable { case idle, downloading, building, reloading }
+    public enum Phase: Equatable, Sendable { case idle, downloading, building }
 
     public struct Progress: Equatable, Sendable {
         public var phase: Phase
@@ -20,7 +20,6 @@ public actor SyncEngine {
     private let paths: SharedPaths
     private let downloader: ListDownloading
     private let compiler: FilterCompiling
-    private let reconciler: Reconciler
     private let refreshInterval: TimeInterval
     private let retryInterval: TimeInterval
     private let missingTextRetryInterval: TimeInterval
@@ -36,14 +35,13 @@ public actor SyncEngine {
     public private(set) var lastBuildError: String?
 
     public init(paths: SharedPaths = .current, downloader: ListDownloading, compiler: FilterCompiling,
-                reloader: SafariReloading, refreshInterval: TimeInterval = 24 * 60 * 60,
+                refreshInterval: TimeInterval = 24 * 60 * 60,
                 retryInterval: TimeInterval = 60 * 60, missingTextRetryInterval: TimeInterval = 60,
-                debounce: Duration = .seconds(1), retryDelay: Duration = .milliseconds(300),
+                debounce: Duration = .seconds(1),
                 onProgress: @escaping @Sendable (Progress) -> Void = { _ in }) {
         self.paths = paths
         self.downloader = downloader
         self.compiler = compiler
-        self.reconciler = Reconciler(paths: paths, reloader: reloader, retryDelay: retryDelay)
         self.refreshInterval = refreshInterval
         self.retryInterval = retryInterval
         self.missingTextRetryInterval = missingTextRetryInterval
@@ -54,7 +52,7 @@ public actor SyncEngine {
     /// Whether a caller asked for another pass of the run in progress.
     var rerunRequested: Bool { again }
 
-    /// Reconciles shared state, optionally refreshing all enabled lists first. A call during a
+    /// Updates the DNS blocklist, optionally refreshing all enabled lists first. A call during a
     /// run asks it for another pass and returns when that run, extra pass included, finishes.
     /// Cancelling any caller stops the run; it is safe to interrupt at any point.
     public func run(forceDownload: Bool = false) async {
@@ -81,31 +79,40 @@ public actor SyncEngine {
             current = nil
             onProgress(.idle)
         }
+        paths.removeLegacySafariFiles()
         repeat {
             again = false
             guard !Task.isCancelled, let settings = try? SettingsStore(paths: paths).load() else { return }
-            let updater = FilterUpdater(paths: paths)
-            let downloads = DownloadsStore(paths: paths)
-            let records = downloads.load()
-            let enabled = settings.lists.filter(\.enabled)
-            // Due per list, so a list that keeps failing doesn't make every run fetch all the others.
-            let force = forceDownloadRequested
-            forceDownloadRequested = false
-            let lists = enabled.filter { list in
-                force || DownloadRecord.isDue(records[list.id], hasText: updater.hasCachedText(for: list),
-                                              refreshInterval: refreshInterval, retryInterval: retryInterval,
-                                              missingTextRetryInterval: missingTextRetryInterval)
-            }
-            if !lists.isEmpty {
-                onProgress(Progress(phase: .downloading, completed: 0, total: lists.count))
-                _ = await updater.download(lists, using: downloader)
-            }
+            do {
+                let updater = FilterUpdater(paths: paths)
+                let enabled = settings.lists.filter(\.enabled)
+                try DownloadsStore(paths: paths).maintain(lists: settings.lists)
+                var cache = try updater.cacheState(for: enabled)
+                // Due per list, so a list that keeps failing doesn't make every run fetch all the others.
+                let force = forceDownloadRequested
+                forceDownloadRequested = false
+                let lists = enabled.filter { list in
+                    let record = cache.records[list.id]
+                    let matchesSource = record?.sourceURL == list.url
+                    let attemptedSource = record?.lastAttemptURL == list.url
+                    let hasText = matchesSource && cache.digests[list.id] != nil
+                    let retryRecord = matchesSource || attemptedSource ? record : nil
+                    return force || DownloadRecord.isDue(retryRecord, hasText: hasText,
+                                                refreshInterval: refreshInterval, retryInterval: retryInterval,
+                                                missingTextRetryInterval: missingTextRetryInterval)
+                }
+                if !lists.isEmpty {
+                    onProgress(Progress(phase: .downloading, completed: 0, total: lists.count))
+                    _ = try await updater.downloadChecked(lists, using: downloader)
+                    guard !Task.isCancelled else { return }
+                    cache = try updater.cacheState(for: enabled)
+                }
 
-            guard !Task.isCancelled else { return }
-            let fingerprint = BuildInputs.fingerprint(settings: settings, downloads: downloads.load())
-            if fingerprint != BuildRecord.load(paths: paths)?.fingerprint {
-                onProgress(Progress(phase: .building, completed: 0, total: 0))
-                do {
+                guard !Task.isCancelled else { return }
+                let fingerprint = BuildInputs.fingerprint(settings: settings, listDigests: cache.digests)
+                let previousBuild = BuildRecord.load(paths: paths)
+                if previousBuild?.matches(fingerprint: fingerprint, dnsBlocklist: paths.dnsBlocklist) != true {
+                    onProgress(Progress(phase: .building, completed: 0, total: 0))
                     let build = Task.detached { [compiler] in try compiler.build(settings: settings) }
                     let output = try await withTaskCancellationHandler {
                         try await build.value
@@ -114,22 +121,16 @@ public actor SyncEngine {
                     }
                     guard !Task.isCancelled else { return }
                     if again { continue }
-                    _ = try compiler.publish(output, fingerprint: fingerprint)
+                    let builtFingerprint = BuildInputs.fingerprint(settings: settings, listDigests: output.listDigests)
+                    _ = try compiler.publish(output, fingerprint: builtFingerprint)
                     lastBuildError = nil
-                } catch {
-                    guard !Task.isCancelled else { return }
-                    lastBuildError = error.localizedDescription
+                } else {
+                    lastBuildError = nil
                 }
-            } else {
-                lastBuildError = nil
+            } catch {
+                guard !Task.isCancelled else { return }
+                lastBuildError = error.localizedDescription
             }
-
-            guard !Task.isCancelled else { return }
-            await reconciler.reconcile(rollback: true, shouldStop: { [weak self] in
-                await self?.again ?? true
-            }, progress: { [onProgress] completed, total in
-                onProgress(Progress(phase: .reloading, completed: completed, total: total))
-            })
         } while again && !Task.isCancelled
     }
 
