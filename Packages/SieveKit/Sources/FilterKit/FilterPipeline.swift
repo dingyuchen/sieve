@@ -113,18 +113,17 @@ public struct FilterPipeline: Sendable {
         }
 
         var shards: [BlockerShard: ShardOutput] = [:]
+        let convertedExceptions = converter.convertExceptions(exceptions)
         for shard in BlockerShard.allCases {
-            let result = converter.convert(
-                network: networkByShard[shard] ?? [],
-                cosmetic: cosmeticByShard[shard] ?? [],
-                exceptions: exceptions
-            )
             // A shard with only exceptions blocks nothing; emit an empty list instead.
             let hasBlocking = !(networkByShard[shard]?.isEmpty ?? true) || !(cosmeticByShard[shard]?.isEmpty ?? true)
-            let rules = hasBlocking ? result.rules : []
+            let result = hasBlocking
+                ? converter.convert(network: networkByShard[shard] ?? [], cosmetic: cosmeticByShard[shard] ?? [],
+                                    exceptions: exceptions, converted: convertedExceptions)
+                : SafariConversionResult(rules: [], skipped: convertedExceptions.skipped, truncated: 0)
             shards[shard] = ShardOutput(
-                json: try ContentBlockerRule.encode(rules),
-                ruleCount: rules.count,
+                json: try ContentBlockerRule.encode(result.rules),
+                ruleCount: result.rules.count,
                 skipped: result.skipped,
                 truncated: result.truncated
             )

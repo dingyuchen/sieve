@@ -50,30 +50,51 @@ public struct SafariConverter: Sendable {
         self.selectorsPerRule = selectorsPerRule
     }
 
+    /// Exception rules in Safari's format. They are the same in every shard, so they are
+    /// converted once and passed to `convert` for each shard.
+    public struct ConvertedExceptions: Sendable {
+        var network: [ContentBlockerRule] = []
+        var cosmetic: [ContentBlockerRule] = []
+        var document: [ContentBlockerRule] = []
+        /// Exceptions Safari can't express.
+        public var skipped = 0
+    }
+
+    public func convertExceptions(_ exceptions: GlobalExceptions) -> ConvertedExceptions {
+        var result = ConvertedExceptions()
+        for rule in exceptions.network {
+            let scope = rule.exceptionScope
+            if scope.isSuperset(of: .document) {
+                if let r = convertDocumentException(rule) { result.document.append(r) } else { result.skipped += 1 }
+                continue
+            }
+            if scope.contains(.network) {
+                if let r = convertNetwork(rule) { result.network.append(r) } else { result.skipped += 1 }
+            }
+            if scope.contains(.cosmetic) {
+                if let r = convertCosmeticException(rule) { result.cosmetic.append(r) } else { result.skipped += 1 }
+            }
+        }
+        return result
+    }
+
     public func convert(network: [NetworkRule], cosmetic: [CosmeticRule], exceptions: GlobalExceptions) -> SafariConversionResult {
-        var skipped = 0
+        convert(network: network, cosmetic: cosmetic, exceptions: exceptions, converted: convertExceptions(exceptions))
+    }
+
+    /// `converted` must come from `convertExceptions(exceptions)`.
+    public func convert(network: [NetworkRule], cosmetic: [CosmeticRule], exceptions: GlobalExceptions,
+                        converted: ConvertedExceptions) -> SafariConversionResult {
+        var skipped = converted.skipped
         var blocks: [ContentBlockerRule] = []
         var importantBlocks: [ContentBlockerRule] = []
-        var networkExceptions: [ContentBlockerRule] = []
-        var cosmeticExceptions: [ContentBlockerRule] = []
-        var documentExceptions: [ContentBlockerRule] = []
+        let networkExceptions = converted.network
+        let cosmeticExceptions = converted.cosmetic
+        let documentExceptions = converted.document
 
         for rule in network where !rule.isException {
             guard let converted = convertNetwork(rule) else { skipped += 1; continue }
             if rule.isImportant { importantBlocks.append(converted) } else { blocks.append(converted) }
-        }
-        for rule in exceptions.network {
-            let scope = rule.exceptionScope
-            if scope.isSuperset(of: .document) {
-                if let r = convertDocumentException(rule) { documentExceptions.append(r) } else { skipped += 1 }
-                continue
-            }
-            if scope.contains(.network) {
-                if let r = convertNetwork(rule) { networkExceptions.append(r) } else { skipped += 1 }
-            }
-            if scope.contains(.cosmetic) {
-                if let r = convertCosmeticException(rule) { cosmeticExceptions.append(r) } else { skipped += 1 }
-            }
         }
 
         let (generic, specific, cosmeticSkipped) = convertCosmetic(cosmetic, exceptions: exceptions)
