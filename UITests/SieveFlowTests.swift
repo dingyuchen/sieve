@@ -73,7 +73,7 @@ final class SieveFlowTests: XCTestCase {
 
     func test03_MyRules() {
         let app = sieve.app
-        let rule = "||ads.sieve-ui-test.example^"
+        let rule = "||sieve-test-\(UUID().uuidString.lowercased()).example^"
         app.launch()
         sieve.tab("My Rules")
 
@@ -81,11 +81,11 @@ final class SieveFlowTests: XCTestCase {
         let save = app.navigationBars["My Rules"].buttons["Save"]
         XCTAssertFalse(save.isEnabled)
         let savedRules = editor.value as? String ?? ""
+        let separator = savedRules.isEmpty || savedRules.hasSuffix("\n") ? "" : "\n"
+        let appendedRule = separator + rule
         editor.tap()
-        if savedRules.contains(rule) {
-            editor.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: savedRules.count))
-        }
-        editor.typeText(rule)
+        editor.typeKey(.downArrow, modifierFlags: .command)
+        editor.typeText(appendedRule)
         XCTAssertTrue(save.isEnabled)
         save.tap()
         XCTAssertFalse(save.isEnabled)
@@ -94,8 +94,8 @@ final class SieveFlowTests: XCTestCase {
         app.terminate()
         app.launch()
         sieve.tab("My Rules")
-        waitUntil(timeout: 10, "DNS rule should persist after relaunch") {
-            (editor.value as? String)?.contains(rule) == true
+        waitUntil(timeout: 10, "The existing rules and appended DNS rule should persist after relaunch") {
+            (editor.value as? String) == savedRules + appendedRule
         }
         pause()
     }
@@ -126,21 +126,27 @@ final class SieveFlowTests: XCTestCase {
 
     // MARK: 5. DNS protection and manual update
 
-    func test05_DNSAndUpdate() {
+    func test05_DNSAndUpdate() throws {
         let app = sieve.app
         app.launch()
         waitFor(app.navigationBars["Sieve"])
-        pause()
-
-        // An unchanged download can finish before the progress capsule is visible.
-        // Check the enabled DNS list’s updated timestamp after the manual update.
-        app.navigationBars["Sieve"].buttons["Update filters"].tap()
         sieve.waitForUpdateToFinish(self)
         sieve.tab("Filters")
-        let base = app.switches["filter-list-adguard-dns"]
-        waitFor(base)
-        XCTAssertTrue(base.label.contains("Updated now") || base.label.contains("second"),
-                      "Update filters did not check the lists, AdGuard DNS filter shows: \(base.label)")
+
+        let base = waitFor(app.switches["filter-list-adguard-dns"])
+        waitUntil(timeout: 120, "AdGuard DNS filter should have a successful startup or cached check") {
+            sieve.lastSuccessfulCheck(for: base) != nil
+        }
+        let previousCheck = try XCTUnwrap(sieve.lastSuccessfulCheck(for: base))
+        sieve.tab("Protection")
+        waitFor(app.navigationBars["Sieve"]).buttons["Update filters"].tap()
+
+        sieve.tab("Filters")
+        waitUntil(timeout: 300, "Manual update should advance the AdGuard DNS filter check timestamp") {
+            guard let latestCheck = sieve.lastSuccessfulCheck(for: base) else { return false }
+            return latestCheck > previousCheck
+        }
+        sieve.waitForUpdateToFinish(self)
         pause(1.5)
         sieve.tab("Protection")
         waitFor(app.navigationBars["Sieve"])

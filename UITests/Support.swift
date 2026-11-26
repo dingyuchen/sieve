@@ -63,6 +63,15 @@ struct SieveDriver {
         app.switches.matching(NSPredicate(format: "label BEGINSWITH %@", name)).firstMatch
     }
 
+    func lastSuccessfulCheck(for list: XCUIElement) -> Date? {
+        let label = list.label
+        guard let range = label.range(of: #"Updated [0-9-]+T[0-9:.]+Z"#, options: .regularExpression) else {
+            return nil
+        }
+        let timestamp = String(label[range].dropFirst("Updated ".count))
+        return try? Date(timestamp, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true))
+    }
+
     /// Taps the switch part of a SwiftUI Toggle row (tapping the label area does not toggle it).
     func flip(_ toggle: XCUIElement) {
         toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()

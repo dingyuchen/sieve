@@ -124,6 +124,7 @@ private struct FilterListRow: View {
                     Text("Updated \(date.formatted(.relative(presentation: .named)))")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .accessibilityLabel("Updated \(date.ISO8601Format(.init(includingFractionalSeconds: true)))")
                 } else {
                     Text(list.url.host() ?? list.url.absoluteString).font(.caption).foregroundStyle(.secondary)
                 }
